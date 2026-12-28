@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#08090d">
+    <meta name="description" content="Nightmare — a private web OS for browsing, games, and apps.">
+    <title>Nightmare</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/nightmare.css">
+    <script src="/uv/uv.bundle.js" defer></script>
+    <script src="/uv.config.js" defer></script>
+    <script src="/nightmare.js" defer></script>
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="browser">
+        <div class="tab-row">
+          <div class="window-controls" aria-hidden="true"><i></i><i></i><i></i></div>
+          <nav id="tabs" class="tabs" aria-label="Browser tabs"></nav>
+          <button id="new-tab" class="icon-button new-tab" type="button" aria-label="Open new tab" title="New tab">+</button>
+          <nav class="workspace-nav" aria-label="Nightmare apps">
+            <button class="workspace-link" data-hub="games" type="button">Games</button>
+            <button class="workspace-link" data-hub="apps" type="button">Apps</button>
+          </nav>
+          <button id="settings-button" class="icon-button settings-button" type="button" aria-label="Open settings" title="Settings">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.2a3.8 3.8 0 1 0 0 7.6 3.8 3.8 0 0 0 0-7.6Zm9 4.9v-2.2l-2.2-.7a7 7 0 0 0-.6-1.5l1.1-2-1.6-1.6-2 1.1a7 7 0 0 0-1.5-.6L13.5 3h-2.2l-.7 2.2a7 7 0 0 0-1.5.6l-2-1.1-1.6 1.6 1.1 2a7 7 0 0 0-.6 1.5l-2.2.7v2.2l2.2.7a7 7 0 0 0 .6 1.5l-1.1 2 1.6 1.6 2-1.1a7 7 0 0 0 1.5.6l.7 2.2h2.2l.7-2.2a7 7 0 0 0 1.5-.6l2 1.1 1.6-1.6-1.1-2a7 7 0 0 0 .6-1.5l2.2-.7Z"/></svg>
+          </button>
+        </div>
+        <div class="toolbar">
+          <div class="nav-controls">
+            <button id="back-button" class="icon-button" type="button" aria-label="Go back" title="Back">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 5-7 7 7 7"/></svg>
+            </button>
+            <button id="forward-button" class="icon-button" type="button" aria-label="Go forward" title="Forward">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 5 7 7-7 7"/></svg>
+            </button>
+            <button id="reload-button" class="icon-button" type="button" aria-label="Reload page" title="Reload">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4.8 9a7.5 7.5 0 0 1 12.7-2L20 12M4 17v-5h5m10.2 3a7.5 7.5 0 0 1-12.7 2L4 12"/></svg>
+            </button>
+            <button id="fullscreen-button" class="icon-button" type="button" aria-label="Toggle fullscreen" title="Fullscreen">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4"/></svg>
+            </button>
+          </div>
+          <form id="address-form" class="address-form" autocomplete="off">
+            <svg class="address-lock" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+            <input id="address-bar" type="text" aria-label="Search or enter a website address" placeholder="Search Google or enter a URL" spellcheck="false">
+            <button class="address-go" type="submit" aria-label="Go to address">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+            </button>
+          </form>
+          <button id="home-button" class="icon-button home-button" type="button" aria-label="New tab page" title="Home">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 11 9-8 9 8v9a1 1 0 0 1-1 1h-6v-7h-4v7H4a1 1 0 0 1-1-1Z"/></svg>
+          </button>
+          <button id="bookmark-button" class="icon-button bookmark-button" type="button" aria-label="Bookmark this page" title="Bookmark this page">☆</button>
+        </div>
+      </header>
+      <nav id="bookmarks-bar" class="bookmarks-bar" aria-label="Bookmarks"></nav>
+      <section id="tab-views" class="tab-views" aria-live="off"></section>
+      <div class="bottom-glow" aria-hidden="true"></div>
+    </main>
+
+    <dialog id="settings-dialog" class="settings-dialog">
+      <form method="dialog" class="settings-panel">
+        <div class="settings-heading">
+          <div>
+            <p class="eyebrow">NIGHTMARE CONTROL</p>
+            <h2>Settings</h2>
+          </div>
+          <button class="icon-button close-settings" aria-label="Close settings" value="close">×</button>
+        </div>
+        <section class="settings-section">
+          <h3>Appearance</h3>
+          <label class="select-label" for="theme-select">Theme</label>
+          <select id="theme-select">
+            <option value="crimson">Nightmare Crimson</option>
+            <option value="abyss">Abyss Purple</option>
+            <option value="emerald">Cyber Emerald</option>
+            <option value="stealth">Stealth Monochrome</option>
+          </select>
+        </section>
+        <section class="settings-section">
+          <h3>Search & privacy</h3>
+          <label class="select-label" for="engine-select">Default search engine</label>
+          <select id="engine-select">
+            <option value="google">Google</option>
+            <option value="duckduckgo">DuckDuckGo</option>
+            <option value="brave">Brave</option>
+          </select>
+          <div class="setting-row">
+            <div><h4>Tab cloaker</h4><p>Change this app tab's title and icon.</p></div>
+            <label class="switch" aria-label="Enable tab cloaking">
+              <input id="cloak-toggle" type="checkbox"><span class="switch-track"></span>
+            </label>
+          </div>
+          <label class="select-label" for="cloak-preset">Cloak preset</label>
+          <select id="cloak-preset">
+            <option value="drive">Google Drive</option>
+            <option value="classroom">Google Classroom</option>
+            <option value="canvas">Canvas</option>
+            <option value="wikipedia">Wikipedia</option>
+          </select>
+          <button id="about-blank-button" class="secondary-button" type="button">Open in about:blank</button>
+          <p class="settings-note">Opens a blank window containing Nightmare in an embedded frame.</p>
+        </section>
+        <section class="settings-section">
+          <h3>Panic key</h3>
+          <p class="settings-note">Tap Escape twice quickly, or choose a key, to replace this page with a safe destination.</p>
+          <label class="select-label" for="panic-key">Hotkey</label>
+          <input id="panic-key" class="settings-input" maxlength="1" value="`" aria-label="Panic hotkey">
+          <label class="select-label" for="panic-url">Safe URL</label>
+          <input id="panic-url" class="settings-input" type="url" value="https://google.com">
+        </section>
+      </form>
+    </dialog>
+  </body>
+</html>
