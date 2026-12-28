@@ -787,7 +787,7 @@ function createMemberCard(user) {
 function makeRolePill(role, customBadge) {
   if (customBadge?.label) {
     const pill = document.createElement("span");
-    pill.className = "role-pill custom-role-pill";
+    pill.className = `role-pill custom-role-pill${customBadge.label === "AI BOT" ? " ai-bot-badge" : ""}`;
     pill.textContent = customBadge.label;
     pill.style.setProperty("--role-color", customBadge.color || "#a77bff");
     return pill;
@@ -847,7 +847,7 @@ function renderChatFeed() {
       previous.userId === message.userId &&
       message.timestamp - previous.timestamp < 5 * 60 * 1000;
     const item = document.createElement("article");
-    item.className = `chat-message${grouped ? " grouped" : ""}${message.system ? " system-message" : ""}`;
+    item.className = `chat-message${grouped ? " grouped" : ""}${message.system ? " system-message" : ""}${message.bot ? " ai-bot-message" : ""}`;
     item.dataset.messageId = message.id;
     if (!grouped) {
       const avatar = document.createElement("div");
@@ -1087,16 +1087,18 @@ function updateTimeoutBanner(until) {
   timeoutTicker = setInterval(draw, 1_000);
 }
 
-function appendPrivateChatLine(text) {
+function appendPrivateChatLine(text, bot = false) {
   chat.messages.push({
     id: `local-${Date.now()}-${Math.random()}`,
     userId: "nightmare-local",
-    name: "Nightmare",
-    handle: "nightmare",
-    color: "#a8a6b2",
+    name: bot ? "NIGHTMARE AI" : "Nightmare",
+    handle: bot ? "nightmare-ai" : "nightmare",
+    color: bot ? "#c28bff" : "#a8a6b2",
+    badge: bot ? { label: "AI BOT", color: "#a176ff" } : null,
     text,
     timestamp: Date.now(),
     system: true,
+    bot,
     reactions: {},
   });
   chat.messages = chat.messages.slice(-50);
@@ -1186,6 +1188,8 @@ function handleChatPayload(data) {
     document.querySelector("#announcement-banner").hidden = !activeAnnouncement;
   } else if (data.type === "moderation") {
     appendPrivateChatLine(data.message || "[MOD] A moderation action occurred.");
+  } else if (data.type === "ai-warning" || data.type === "ai-status") {
+    appendPrivateChatLine(data.message || "NIGHTMARE AI moderation update.", true);
   } else if (data.type === "timeout") {
     updateTimeoutBanner(Number(data.until));
     if (data.reason) appendPrivateChatLine(`Timeout reason: ${data.reason}`);
@@ -1607,5 +1611,5 @@ document.querySelector("#stealth-toggle").setAttribute("aria-pressed", String(do
 document.querySelector("#chat-workspace").classList.toggle("stealth-blur", document.querySelector("#chat-stealth-setting").checked);
 connectChat();
 navigator.serviceWorker?.register("/uv/uv.sw.js", { scope: "/" }).catch((error) => {
-  console.error("Could not register the proxy service worker:", error);
+  console.debug("Proxy service worker registration skipped:", error);
 });

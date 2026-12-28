@@ -138,8 +138,22 @@
           <div class="members-header"><span>MEMBERS</span><button id="members-refresh" type="button" title="Refresh online list">↻</button></div>
           <section class="member-group"><div class="member-group-title">OWNER — <span id="owner-count">0</span></div><div id="owner-list" class="member-list"></div></section>
           <section class="member-group"><div class="member-group-title">MODS — <span id="mods-count">0</span></div><div id="mods-list" class="member-list"></div></section>
+          <section class="member-group ai-guard-group">
+            <div class="member-group-title">AI GUARD — <span>1</span></div>
+            <article class="member-card ai-guard-card" aria-label="NIGHTMARE AI auto-moderation bot">
+              <div class="member-banner ai-bot-banner"></div>
+              <div class="member-card-body">
+                <div class="member-avatar-wrap"><div class="member-avatar ai-bot-avatar">N</div><i class="online-dot"></i></div>
+                <div class="member-detail">
+                  <div class="member-name-line"><b>NIGHTMARE AI</b></div>
+                  <div class="member-badges"><span class="role-pill ai-bot-badge">AI BOT</span></div>
+                  <small class="member-status">Autonomous chat safety</small>
+                </div>
+              </div>
+            </article>
+          </section>
           <section class="member-group member-online-group"><div class="member-group-title">ONLINE — <span id="members-online-count">0</span></div><div id="member-list" class="member-list"></div></section>
-          <div id="members-empty" class="members-empty">You're first here.<br>Say hi when someone joins.</div>
+          <div id="members-empty" class="members-empty">No other users are here right now.<br>Say hi when someone joins.</div>
           <div class="members-footer"><span class="status-legend"></span>Here right now</div>
         </aside>
       </section>

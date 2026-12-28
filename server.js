@@ -44,6 +44,18 @@ const slowModes = new Map();
 const ghostedUsers = new Map();
 const customBadges = new Map();
 const badgeColors = ["#ff647c", "#a77bff", "#48d4a7", "#5b9cff", "#ffb650", "#f07ab9"];
+const spamBehavior = new Map();
+const spamBehaviorTimers = new Map();
+const spamStrikes = new Map();
+const SPAM_HISTORY_MS = 15_000;
+const STRIKE_DECAY_MS = 10 * 60_000;
+const AUTOMOD_LEVELS = {
+  strict: { flood: 4, duplicates: 2, maxLength: 350, urls: 2, mentions: 2, invites: 2 },
+  normal: { flood: 5, duplicates: 3, maxLength: 450, urls: 3, mentions: 3, invites: 2 },
+  chill: { flood: 7, duplicates: 4, maxLength: 700, urls: 5, mentions: 5, invites: 4 },
+};
+let autoModEnabled = true;
+let autoModSensitivity = "normal";
 
 function getRoom(name) {
   let room = chatRooms.get(name);
@@ -197,11 +209,11 @@ function postRoomMessage(roomName, state, text, replyTo = null, system = false, 
   const message = {
     id: randomUUID(),
     userId: state.id,
-    name: system ? "Nightmare" : state.name,
-    color: system ? "#a8a6b2" : state.color,
-    handle: system ? "nightmare" : state.handle,
+    name: system ? (state.bot ? "NIGHTMARE AI" : "Nightmare") : state.name,
+    color: system ? (state.bot ? "#c28bff" : "#a8a6b2") : state.color,
+    handle: system ? (state.bot ? "nightmare-ai" : "nightmare") : state.handle,
     role: system ? "" : state.role,
-    badge: system ? null : state.badge,
+    badge: system ? (state.bot ? { label: "AI BOT", color: "#a176ff" } : null) : state.badge,
     avatarUrl: system ? "" : state.avatarUrl,
     text: content,
     attachment: safeAttachment(attachment),
@@ -215,6 +227,7 @@ function postRoomMessage(roomName, state, text, replyTo = null, system = false, 
       : null,
     reactions: {},
     system,
+    bot: Boolean(state.bot),
     edited: false,
   };
   room.history.push(message);
@@ -299,6 +312,36 @@ function sendRateLimitedMessage(client, state, text, replyTo = null, attachment 
     sendChat(client, { type: "error", message: `Slowmode: wait ${Math.ceil((cooldown * 1_000 - elapsed) / 1_000)}s before sending again.` });
     return;
   }
+  const spamReason = detectSpam(state, text);
+  if (spamReason) {
+    const strike = addSpamStrike(state);
+    if (strike === 1) {
+      sendChat(client, {
+        type: "ai-warning",
+        message: "Spam detected. Slow down or you will be timed out.",
+      });
+      return;
+    }
+    if (strike === 2) {
+      const until = Date.now() + 2 * 60_000;
+      timedOutUsers.set(state.identity, until);
+      sendChat(client, { type: "timeout", until, reason: spamReason });
+      postAiNotice(state.room, `[AI AUTO-MOD] Timed out ${state.name} for 2m (Reason: Message flooding / spam)`);
+      return;
+    }
+
+    const keys = new Set([keyFor(state.handle), keyFor(state.name)].filter(Boolean));
+    const record = { identity: state.identity, ip: state.ip, keys };
+    bannedUsers.add(state.identity);
+    for (const key of keys) {
+      bannedUsers.add(key);
+      banRecords.set(key, record);
+    }
+    if (state.ip) bannedIPs.add(state.ip);
+    postAiNotice(state.room, `[AI AUTO-MOD] Banned ${state.name} (Reason: Repeated spam after timeout)`);
+    client.close(4003, "Banned for repeated spam");
+    return;
+  }
   const now = Date.now();
   state.messageTimes = state.messageTimes.filter((time) => now - time < RATE_WINDOW_MS);
   if (state.messageTimes.length >= RATE_LIMIT) {
@@ -355,6 +398,120 @@ function systemNotice(roomName, text) {
   }, text, null, true);
 }
 
+function postAiNotice(roomName, text) {
+  postRoomMessage(roomName, {
+    id: "nightmare-ai",
+    identity: "nightmare-ai",
+    name: "NIGHTMARE AI",
+    handle: "nightmare-ai",
+    color: "#c28bff",
+    bot: true,
+  }, text, null, true);
+}
+
+function normalizeSpamText(text) {
+  return String(text)
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/(?:https?:\/\/|www\.)\S+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/\S*)?/gi, " url ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+function textSimilarity(left, right) {
+  if (left === right) return 1;
+  if (left.length < 4 || right.length < 4) return 0;
+  const bigrams = (text) => {
+    const result = new Set();
+    for (let index = 0; index < text.length - 1; index += 1) result.add(text.slice(index, index + 2));
+    return result;
+  };
+  const leftBigrams = bigrams(left);
+  const rightBigrams = bigrams(right);
+  let shared = 0;
+  for (const bigram of leftBigrams) if (rightBigrams.has(bigram)) shared += 1;
+  return (2 * shared) / (leftBigrams.size + rightBigrams.size);
+}
+
+function detectSpam(state, text) {
+  if (!autoModEnabled || isStaff(state)) return "";
+  const now = Date.now();
+  const history = (spamBehavior.get(state.identity) || [])
+    .filter((entry) => now - entry.timestamp <= SPAM_HISTORY_MS);
+  const config = AUTOMOD_LEVELS[autoModSensitivity];
+  const normalized = normalizeSpamText(text);
+  const mentionCount = [...text.matchAll(/@(?:everyone|here|[\w.-]{2,32})|<@!?\d+>/gi)].length;
+  const inviteCount = [...text.matchAll(/(?:discord\.gg|discord(?:app)?\.com\/invite)\/[a-z0-9]+/gi)].length;
+  const entry = { timestamp: now, normalized, mentionCount, inviteCount };
+  const urls = [...text.matchAll(/(?:https?:\/\/|www\.)\S+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/\S*)?/gi)].length;
+  const duplicateCount = history.filter((previous) =>
+    previous.normalized && textSimilarity(normalized, previous.normalized) >= 0.88).length + 1;
+  const recentMessages = history.filter((previous) => now - previous.timestamp < 4_000).length + 1;
+  const recentMentions = history.reduce((total, previous) => total + previous.mentionCount, mentionCount);
+  const recentInvites = history.reduce((total, previous) => total + previous.inviteCount, inviteCount);
+
+  history.push(entry);
+  spamBehavior.set(state.identity, history);
+  clearTimeout(spamBehaviorTimers.get(state.identity));
+  const behaviorTimer = setTimeout(() => {
+    if (spamBehavior.get(state.identity) === history) spamBehavior.delete(state.identity);
+    spamBehaviorTimers.delete(state.identity);
+  }, SPAM_HISTORY_MS);
+  behaviorTimer.unref?.();
+  spamBehaviorTimers.set(state.identity, behaviorTimer);
+
+  if (recentMessages >= config.flood) return "Message flooding / spam";
+  if (duplicateCount >= config.duplicates) return "Repeated or copy-paste spam";
+  if (text.length > config.maxLength || /([a-z0-9])\1{14,}/i.test(text)) return "Character flooding";
+  if (urls >= config.urls || recentMentions >= config.mentions || recentInvites >= config.invites) return "Link / raid spam";
+  return "";
+}
+
+function addSpamStrike(state) {
+  const now = Date.now();
+  let record = spamStrikes.get(state.identity);
+  if (!record || now - record.lastViolationAt >= STRIKE_DECAY_MS) {
+    if (record?.decayTimer) clearTimeout(record.decayTimer);
+    record = { count: 0, lastViolationAt: now, name: state.name, handle: state.handle, decayTimer: null };
+    spamStrikes.set(state.identity, record);
+  }
+  record.count += 1;
+  record.lastViolationAt = now;
+  record.name = state.name;
+  record.handle = state.handle;
+  clearTimeout(record.decayTimer);
+  record.decayTimer = setTimeout(() => {
+    if (spamStrikes.get(state.identity) === record &&
+        Date.now() - record.lastViolationAt >= STRIKE_DECAY_MS) {
+      spamStrikes.delete(state.identity);
+    }
+  }, STRIKE_DECAY_MS);
+  record.decayTimer.unref?.();
+  return record.count;
+}
+
+function resolveStrikeTarget(query) {
+  const target = findUser(query);
+  if (target) return { identity: target.identity, name: target.name, handle: target.handle };
+  const search = keyFor(query);
+  for (const [identity, record] of spamStrikes) {
+    if (keyFor(record.name) === search || keyFor(record.handle) === search) {
+      return { identity, name: record.name, handle: record.handle };
+    }
+  }
+  return null;
+}
+
+function clearSpamStrikes(identity) {
+  const record = spamStrikes.get(identity);
+  if (record?.decayTimer) clearTimeout(record.decayTimer);
+  spamStrikes.delete(identity);
+  spamBehavior.delete(identity);
+  clearTimeout(spamBehaviorTimers.get(identity));
+  spamBehaviorTimers.delete(identity);
+}
+
 function hashColor(text) {
   let hash = 0;
   for (const character of text) hash = (hash * 31 + character.charCodeAt(0)) | 0;
@@ -376,6 +533,8 @@ function sendCommandHelp(client, state) {
     "/timeout <user> [minutes] [reason], /untimeout <user>",
     "/kick <user> [reason], /ban <user> [reason], /unban <user>",
     "/lock, /unlock, /slowmode <seconds>, /purge [count]",
+    "/automod on|off|strict|normal|chill",
+    "/strikes <user>, /clearstrikes <user>",
   ];
   const owner = [
     "/dev <password> — authenticate as owner",
@@ -505,6 +664,46 @@ function handleChatCommand(client, state, commandText) {
       const removed = room.history.splice(Math.max(0, room.history.length - count), count);
       broadcastRoom(state.room, { type: "purge", messageIds: removed.map((message) => message.id) });
       systemNotice(state.room, `${state.name} purged ${count} message${count === 1 ? "" : "s"}.`);
+      return;
+    }
+    case "/automod": {
+      if (!canModerate(state)) return denyStaff();
+      const setting = argument.toLowerCase();
+      if (setting === "on" || setting === "off") {
+        autoModEnabled = setting === "on";
+        sendChat(client, {
+          type: "ai-status",
+          message: `NIGHTMARE AI auto-moderation is ${autoModEnabled ? "enabled" : "disabled"} (${autoModSensitivity} mode).`,
+        });
+        return;
+      }
+      if (Object.hasOwn(AUTOMOD_LEVELS, setting)) {
+        autoModSensitivity = setting;
+        sendChat(client, {
+          type: "ai-status",
+          message: `NIGHTMARE AI sensitivity set to ${autoModSensitivity}.`,
+        });
+        return;
+      }
+      return usage("/automod on|off|strict|normal|chill");
+    }
+    case "/strikes":
+    case "/clearstrikes": {
+      if (!canModerate(state)) return denyStaff();
+      if (!argument) return usage(`${commandName} <username>`);
+      const target = resolveStrikeTarget(argument);
+      if (!target) return sendChat(client, { type: "ai-status", message: "No active strike record was found for that user." });
+      if (commandName === "/clearstrikes") {
+        clearSpamStrikes(target.identity);
+        sendChat(client, { type: "ai-status", message: `Cleared NIGHTMARE AI strikes for ${target.name}.` });
+        return;
+      }
+      const record = spamStrikes.get(target.identity);
+      const strikes = record && Date.now() - record.lastViolationAt < STRIKE_DECAY_MS ? record.count : 0;
+      sendChat(client, {
+        type: "ai-status",
+        message: `${target.name} has ${strikes} NIGHTMARE AI strike${strikes === 1 ? "" : "s"}.`,
+      });
       return;
     }
     case "/announce": {

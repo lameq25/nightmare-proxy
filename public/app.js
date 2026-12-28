@@ -246,6 +246,6 @@ cloakToggle.checked = localStorage.getItem("lyra-cloak") === "true";
 createTab();
 setCloaking(cloakToggle.checked);
 
-navigator.serviceWorker?.register("/uv.sw.js", { scope: "/" }).catch((error) => {
-  console.error("Could not register the proxy service worker:", error);
+navigator.serviceWorker?.register("/uv/uv.sw.js", { scope: "/" }).catch((error) => {
+  console.debug("Proxy service worker registration skipped:", error);
 });
