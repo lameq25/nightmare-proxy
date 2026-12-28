@@ -67,13 +67,29 @@
             <button id="chat-close" class="chat-close" type="button" aria-label="Close chat">×</button>
           </header>
           <div class="channel-section">
-            <div class="channel-category"><span>TEXT CHANNELS</span><span class="category-line"></span></div>
-            <nav id="chat-channels" class="chat-channels" aria-label="Chat channels"></nav>
-            <button id="create-room" class="create-room" type="button"><span>＋</span> Create Room</button>
+            <section class="channel-category-group">
+              <button class="channel-category collapsible-category" type="button" aria-expanded="true" data-category="messages"><span class="category-chevron">⌄</span><span>MESSAGES</span><span class="category-line"></span></button>
+              <button id="create-room" class="category-add" type="button" aria-label="Create DM or room">+</button>
+              <nav id="chat-messages-channels" class="chat-channels category-content" aria-label="Messages and rooms"></nav>
+            </section>
+            <section class="channel-category-group">
+              <button class="channel-category collapsible-category" type="button" aria-expanded="true" data-category="info"><span class="category-chevron">⌄</span><span>INFO</span><span class="category-line"></span></button>
+              <nav id="chat-info-channels" class="chat-channels category-content" aria-label="Information channels"></nav>
+            </section>
+            <section class="channel-category-group">
+              <button class="channel-category collapsible-category" type="button" aria-expanded="true" data-category="social"><span class="category-chevron">⌄</span><span>SOCIAL</span><span class="category-line"></span></button>
+              <nav id="chat-social-channels" class="chat-channels category-content" aria-label="Social channels"></nav>
+            </section>
+            <section class="channel-category-group">
+              <button class="channel-category collapsible-category" type="button" aria-expanded="true" data-category="support"><span class="category-chevron">⌄</span><span>SUPPORT</span><span class="category-line"></span></button>
+              <nav id="chat-support-channels" class="chat-channels category-content" aria-label="Support channels"></nav>
+            </section>
           </div>
           <footer class="chat-profile-bar">
-            <div id="profile-avatar" class="profile-avatar">N</div>
-            <div class="profile-identity"><b id="profile-name">Wanderer</b><span><i class="online-dot"></i><span id="profile-status">Online</span></span></div>
+            <div class="profile-avatar-wrap"><div id="profile-avatar" class="profile-avatar">N</div><i class="online-dot"></i></div>
+            <div class="profile-identity"><b id="profile-name">Wanderer</b><span id="profile-handle">@wanderer</span><span id="profile-role"></span></div>
+            <button id="profile-mute" class="profile-mini-button" type="button" aria-label="Mute notification sounds" title="Mute notification sounds">◖</button>
+            <button id="profile-deafen" class="profile-mini-button" type="button" aria-label="Deafen notifications" title="Deafen notifications">◉</button>
             <button id="profile-settings" class="profile-settings" type="button" aria-label="Profile and chat settings" title="Profile and chat settings">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.2a3.8 3.8 0 1 0 0 7.6 3.8 3.8 0 0 0 0-7.6Zm9 4.9v-2.2l-2.2-.7a7 7 0 0 0-.6-1.5l1.1-2-1.6-1.6-2 1.1a7 7 0 0 0-1.5-.6L13.5 3h-2.2l-.7 2.2a7 7 0 0 0-1.5.6l-2-1.1-1.6 1.6 1.1 2a7 7 0 0 0-.6 1.5l-2.2.7v2.2l2.2.7a7 7 0 0 0 .6 1.5l-1.1 2 1.6 1.6 2-1.1a7 7 0 0 0 1.5.6l.7 2.2h2.2l.7-2.2a7 7 0 0 0 1.5-.6l2 1.1 1.6-1.6-1.1-2a7 7 0 0 0 .6-1.5l2.2-.7Z"/></svg>
             </button>
@@ -92,6 +108,9 @@
               <button id="clear-chat" class="chat-tool-button" type="button" title="Clear this chat view">⌫ <span>Clear</span></button>
             </div>
           </header>
+          <div id="announcement-banner" class="announcement-banner" hidden>
+            <span class="announcement-mark">✦</span><div><b>ANNOUNCEMENT</b><p id="announcement-text"></p></div><button id="dismiss-announcement" type="button" aria-label="Dismiss announcement">×</button>
+          </div>
           <section id="chat-feed" class="chat-feed" aria-live="polite" aria-label="Messages"></section>
           <div id="typing-indicator" class="typing-indicator" aria-live="polite"></div>
           <div id="reply-preview" class="reply-preview" hidden>
@@ -100,18 +119,27 @@
           </div>
           <form id="chat-composer" class="chat-composer">
             <button id="emoji-button" class="emoji-button" type="button" aria-label="Insert emoji">☺</button>
+            <button id="attach-button" class="emoji-button attach-button" type="button" aria-label="Embed an image or link">＋</button>
+            <input id="chat-image-upload" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden>
             <input id="chat-input" maxlength="1000" autocomplete="off" placeholder="Message #general" aria-label="Write a message">
+            <button id="gif-button" class="emoji-button gif-button" type="button" aria-label="Open GIF picker">GIF</button>
             <button class="chat-send-button" type="submit" aria-label="Send message">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 4 17 8-17 8 3-8-3-8Zm3 8h14"/></svg>
             </button>
           </form>
+          <div id="gif-picker" class="gif-picker" hidden>
+            <input id="gif-search" aria-label="Search reaction GIFs" placeholder="Search reaction GIFs…">
+            <div id="gif-results" class="gif-results"></div>
+          </div>
+          <div id="timeout-banner" class="timeout-banner" hidden></div>
           <div class="chat-footnote"><span>Enter to send</span><span>Use <kbd>/</kbd> for commands</span></div>
         </main>
         <aside class="members-sidebar">
-          <div class="members-header"><span>COMMUNITY</span><button id="members-refresh" type="button" title="Refresh online list">↻</button></div>
-          <div class="member-group-title">ONLINE — <span id="members-online-count">0</span></div>
-          <div id="member-list" class="member-list"></div>
-          <div id="members-empty" class="members-empty">You're first in the room.<br>Say hi when someone joins.</div>
+          <div class="members-header"><span>MEMBERS</span><button id="members-refresh" type="button" title="Refresh online list">↻</button></div>
+          <section class="member-group"><div class="member-group-title">OWNER — <span id="owner-count">0</span></div><div id="owner-list" class="member-list"></div></section>
+          <section class="member-group"><div class="member-group-title">MODS — <span id="mods-count">0</span></div><div id="mods-list" class="member-list"></div></section>
+          <section class="member-group member-online-group"><div class="member-group-title">ONLINE — <span id="members-online-count">0</span></div><div id="member-list" class="member-list"></div></section>
+          <div id="members-empty" class="members-empty">You're first here.<br>Say hi when someone joins.</div>
           <div class="members-footer"><span class="status-legend"></span>Here right now</div>
         </aside>
       </section>
@@ -180,10 +208,16 @@
         </div>
         <label class="select-label" for="chat-display-name">Display name</label>
         <input id="chat-display-name" class="settings-input" maxlength="24" required>
+        <label class="select-label" for="chat-handle">Username handle</label>
+        <div class="handle-field"><span>@</span><input id="chat-handle" class="settings-input" maxlength="24" required></div>
         <label class="select-label" for="chat-display-color">Name color</label>
         <input id="chat-display-color" class="chat-color-input" type="color" value="#f0445e">
         <label class="select-label" for="chat-status">Status tag</label>
         <input id="chat-status" class="settings-input" maxlength="40" placeholder="Online">
+        <label class="select-label" for="chat-avatar-url">Avatar image URL</label>
+        <input id="chat-avatar-url" class="settings-input" type="url" placeholder="https://…">
+        <label class="select-label" for="chat-banner-url">Profile banner URL or gradient</label>
+        <input id="chat-banner-url" class="settings-input" placeholder="https://… or linear-gradient(...)">
         <label class="chat-setting-check"><input id="chat-sound" type="checkbox"><span>Message notification sound</span></label>
         <label class="chat-setting-check"><input id="chat-stealth-setting" type="checkbox"><span>Stealth blur messages</span></label>
         <button class="primary-button chat-profile-save" type="submit">Save profile</button>

@@ -3,7 +3,7 @@
 const path = require("node:path");
 const http = require("node:http");
 const express = require("express");
-const { randomUUID } = require("node:crypto");
+const { randomUUID, timingSafeEqual } = require("node:crypto");
 const { WebSocketServer, WebSocket } = require("ws");
 const { createBareServer } = require("@tomphttp/bare-server-node");
 
@@ -22,13 +22,28 @@ const ultravioletDirectory = path.join(
 );
 const chatRooms = new Map();
 const clientState = new Map();
-const DEFAULT_CHAT_ROOMS = ["general", "games", "links", "off-topic"];
+const DEFAULT_CHAT_ROOMS = [
+  "general", "games", "links", "off-topic", "rules", "announcements",
+  "updates", "introductions", "art", "music", "help",
+];
 for (const name of DEFAULT_CHAT_ROOMS) chatRooms.set(name, { history: [], clients: new Set() });
 const MESSAGE_LIMIT = 50;
 const MAX_CHAT_ROOMS = 100;
 const RATE_WINDOW_MS = 5_000;
 const RATE_LIMIT = 6;
 const ALLOWED_REACTIONS = new Set(["🔥", "😂", "👍", "💀"]);
+const READ_ONLY_ROOMS = new Set(["rules", "announcements", "updates"]);
+const mods = new Set();
+const owners = new Set();
+const timedOutUsers = new Map();
+const bannedUsers = new Set();
+const bannedIPs = new Set();
+const banRecords = new Map();
+const lockedRooms = new Set();
+const slowModes = new Map();
+const ghostedUsers = new Map();
+const customBadges = new Map();
+const badgeColors = ["#ff647c", "#a77bff", "#48d4a7", "#5b9cff", "#ffb650", "#f07ab9"];
 
 function getRoom(name) {
   let room = chatRooms.get(name);
@@ -39,12 +54,23 @@ function getRoom(name) {
   return room;
 }
 
+function safeBanner(value) {
+  const text = sanitizeText(value, 500);
+  if (/^linear-gradient\((?:135|145|90)deg,\s*#[0-9a-f]{6},\s*#[0-9a-f]{6}\)$/i.test(text)) return text;
+  return safeImageURL(text);
+}
+
 function sanitizeText(value, maxLength = 500) {
   return String(value ?? "")
     .replace(/<[^>]*>/g, "")
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
     .trim()
     .slice(0, maxLength);
+}
+
+function canModerateTarget(actor, target) {
+  if (actor.role === "owner") return actor.identity !== target.identity;
+  return actor.role === "mod" && !["owner", "mod"].includes(target.role);
 }
 
 function sanitizeRoom(value) {
@@ -56,6 +82,45 @@ function sanitizeRoom(value) {
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "")
     .slice(0, 24);
+}
+
+function sanitizeHandle(value) {
+  return String(value ?? "")
+    .toLowerCase()
+    .replace(/^@/, "")
+    .replace(/[^a-z0-9_.-]/g, "")
+    .slice(0, 24);
+}
+
+function safeImageURL(value) {
+  const text = sanitizeText(value, 500);
+  if (!text) return "";
+  try {
+    const url = new URL(text);
+    return ["https:", "http:"].includes(url.protocol) ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
+function safeAttachment(value) {
+  const text = String(value ?? "");
+  const inlineImage = /^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/=]+$/i.test(text);
+  if (inlineImage && text.length <= 12_000) return text;
+  const url = safeImageURL(text);
+  return url && /\.(?:png|jpe?g|gif|webp)(?:[?#].*)?$/i.test(url) ? url : "";
+}
+
+function keyFor(value) {
+  return sanitizeText(value, 64).replace(/^@/, "").toLowerCase();
+}
+
+function isStaff(state) {
+  return state.role === "owner" || state.role === "mod";
+}
+
+function canModerate(state) {
+  return isStaff(state);
 }
 
 function sendChat(client, payload) {
@@ -73,8 +138,13 @@ function roomUsers(roomName) {
     .map((state) => ({
       id: state.id,
       name: state.name,
+      handle: state.handle,
       color: state.color,
       status: state.status,
+      role: state.role,
+      badge: state.badge,
+      avatarUrl: state.avatarUrl,
+      bannerUrl: state.bannerUrl,
     }));
 }
 
@@ -97,16 +167,44 @@ function broadcastRoomDirectory() {
   }
 }
 
-function postRoomMessage(roomName, state, text, replyTo = null, system = false) {
-  const content = sanitizeText(text, 1_000);
+function broadcastAll(payload) {
+  for (const client of chatSockets.clients) sendChat(client, payload);
+}
+
+function sendProfile(client, state) {
+  sendChat(client, {
+    type: "profile",
+    name: state.name,
+    handle: state.handle,
+    color: state.color,
+    status: state.status,
+    role: state.role,
+    badge: state.badge,
+    avatarUrl: state.avatarUrl,
+    bannerUrl: state.bannerUrl,
+  });
+}
+
+function postRoomMessage(roomName, state, text, replyTo = null, system = false, attachment = "") {
+  let content = sanitizeText(text, 1_000);
   if (!content) return;
+  const ghostExpires = ghostedUsers.get(state.identity);
+  if (!system && ghostExpires) {
+    if (ghostExpires > Date.now()) content = "░▒▓ [signal lost in the static] ▓▒░";
+    else ghostedUsers.delete(state.identity);
+  }
   const room = getRoom(roomName);
   const message = {
     id: randomUUID(),
     userId: state.id,
     name: system ? "Nightmare" : state.name,
     color: system ? "#a8a6b2" : state.color,
+    handle: system ? "nightmare" : state.handle,
+    role: system ? "" : state.role,
+    badge: system ? null : state.badge,
+    avatarUrl: system ? "" : state.avatarUrl,
     text: content,
+    attachment: safeAttachment(attachment),
     timestamp: Date.now(),
     replyTo: replyTo && typeof replyTo === "object"
       ? {
@@ -117,6 +215,7 @@ function postRoomMessage(roomName, state, text, replyTo = null, system = false) 
       : null,
     reactions: {},
     system,
+    edited: false,
   };
   room.history.push(message);
   if (room.history.length > MESSAGE_LIMIT) room.history.splice(0, room.history.length - MESSAGE_LIMIT);
@@ -143,6 +242,11 @@ function joinRoom(client, state, requestedRoom) {
     sendChat(client, { type: "error", message: "Room names may use letters, numbers, and hyphens." });
     return;
   }
+  if (bannedUsers.has(state.identity) || bannedUsers.has(keyFor(state.handle)) || bannedUsers.has(keyFor(state.name))) {
+    sendChat(client, { type: "error", message: "You are banned from Nightmare chat." });
+    client.close(4003, "Banned");
+    return;
+  }
   if (!chatRooms.has(roomName) && chatRooms.size >= MAX_CHAT_ROOMS) {
     sendChat(client, { type: "error", message: "The community has reached its room limit." });
     return;
@@ -154,6 +258,8 @@ function joinRoom(client, state, requestedRoom) {
       selfId: state.id,
       history: getRoom(roomName).history,
       users: roomUsers(roomName),
+      locked: lockedRooms.has(roomName),
+      slowmode: slowModes.get(roomName) || 0,
     });
     return;
   }
@@ -168,13 +274,31 @@ function joinRoom(client, state, requestedRoom) {
     selfId: state.id,
     history: room.history,
     users: roomUsers(roomName),
+    locked: lockedRooms.has(roomName),
+    slowmode: slowModes.get(roomName) || 0,
   });
   postRoomMessage(roomName, state, `${state.name} joined the room.`, null, true);
   broadcastMembers(roomName);
   if (isNewRoom) broadcastRoomDirectory();
 }
 
-function sendRateLimitedMessage(client, state, text, replyTo = null) {
+function sendRateLimitedMessage(client, state, text, replyTo = null, attachment = "") {
+  if (!state.room) return;
+  if (READ_ONLY_ROOMS.has(state.room) && state.role !== "owner") {
+    sendChat(client, { type: "error", message: `#${state.room} is read-only. Only the owner can post here.` });
+    return;
+  }
+  if (timeoutNotice(client, state)) return;
+  if (lockedRooms.has(state.room) && !isStaff(state)) {
+    sendChat(client, { type: "error", message: `#${state.room} is locked to staff.` });
+    return;
+  }
+  const cooldown = slowModes.get(state.room) || 0;
+  const elapsed = Date.now() - (state.lastRoomMessage || 0);
+  if (!isStaff(state) && cooldown > 0 && elapsed < cooldown * 1_000) {
+    sendChat(client, { type: "error", message: `Slowmode: wait ${Math.ceil((cooldown * 1_000 - elapsed) / 1_000)}s before sending again.` });
+    return;
+  }
   const now = Date.now();
   state.messageTimes = state.messageTimes.filter((time) => now - time < RATE_WINDOW_MS);
   if (state.messageTimes.length >= RATE_LIMIT) {
@@ -182,14 +306,117 @@ function sendRateLimitedMessage(client, state, text, replyTo = null) {
     return;
   }
   state.messageTimes.push(now);
-  postRoomMessage(state.room, state, text, replyTo);
+  state.lastRoomMessage = now;
+  postRoomMessage(state.room, state, text, replyTo, false, attachment);
+}
+
+function timeoutNotice(client, state) {
+  const timeoutUntil = timedOutUsers.get(state.identity);
+  if (!timeoutUntil) return false;
+  if (timeoutUntil <= Date.now()) {
+    timedOutUsers.delete(state.identity);
+    return false;
+  }
+  sendChat(client, { type: "timeout", until: timeoutUntil });
+  return true;
+}
+
+function findUser(query) {
+  const search = keyFor(query);
+  if (!search) return null;
+  for (const target of clientState.values()) {
+    if (keyFor(target.name) === search || keyFor(target.handle) === search) return target;
+  }
+  return null;
+}
+
+function roleForIdentity(identity) {
+  if (owners.has(identity)) return "owner";
+  if (mods.has(identity)) return "mod";
+  return "";
+}
+
+function refreshUser(target) {
+  target.role = roleForIdentity(target.identity);
+  target.badge = customBadges.get(target.identity) || null;
+  sendProfile(target.client, target);
+  if (target.room) broadcastMembers(target.room);
+}
+
+function systemNotice(roomName, text) {
+  const room = chatRooms.get(roomName);
+  if (!room) return;
+  postRoomMessage(roomName, {
+    id: "nightmare-system",
+    identity: "nightmare-system",
+    name: "Nightmare",
+    handle: "nightmare",
+    color: "#a8a6b2",
+  }, text, null, true);
+}
+
+function hashColor(text) {
+  let hash = 0;
+  for (const character of text) hash = (hash * 31 + character.charCodeAt(0)) | 0;
+  return badgeColors[Math.abs(hash) % badgeColors.length];
+}
+
+function sendCommandHelp(client, state) {
+  const common = [
+    "/nick <name> — change your display name",
+    "/status <text> — set your status line",
+    "/avatar <image_url> — set your avatar",
+    "/banner <image_url> — set your profile banner",
+    "/shrug — send a shrug",
+    "/roll [NdS] — roll dice (example: /roll 2d20)",
+    "/join <room> — join a room",
+    "/clear — clear your local chat view",
+  ];
+  const staff = [
+    "/timeout <user> [minutes] [reason], /untimeout <user>",
+    "/kick <user> [reason], /ban <user> [reason], /unban <user>",
+    "/lock, /unlock, /slowmode <seconds>, /purge [count]",
+  ];
+  const owner = [
+    "/dev <password> — authenticate as owner",
+    "/announce <message> — broadcast an announcement",
+    "/mod <user>, /unmod <user>, /badge <user> <label>",
+    "/nickforce <user> <name>, /ghost <user>",
+  ];
+  sendChat(client, { type: "help", lines: [...common, ...(isStaff(state) ? staff : []), ...(state.role === "owner" ? owner : [])] });
 }
 
 function handleChatCommand(client, state, commandText) {
   const input = sanitizeText(commandText, 1_000);
   const [command, ...argumentsList] = input.split(/\s+/);
   const argument = argumentsList.join(" ").trim();
+  const commandName = command.toLowerCase();
+  const usage = (text) => sendChat(client, { type: "error", message: `Usage: ${text}` });
+  const denyStaff = () => sendChat(client, { type: "error", message: "This command requires Owner or Mod permissions." });
+  const denyOwner = () => sendChat(client, { type: "error", message: "This command requires Owner permissions." });
+
+  if (commandName === "/dev") {
+    const expected = process.env.ADMIN_PASSWORD || "nightmare-owner";
+    const supplied = argument;
+    const suppliedBytes = Buffer.from(supplied);
+    const expectedBytes = Buffer.from(expected);
+    const valid = suppliedBytes.length === expectedBytes.length && timingSafeEqual(suppliedBytes, expectedBytes);
+    if (!valid) {
+      sendChat(client, { type: "error", message: "Invalid owner password." });
+      return;
+    }
+    owners.add(state.identity);
+    state.role = "owner";
+    refreshUser(state);
+    if (state.room) systemNotice(state.room, `${state.name} authenticated as owner.`);
+    return;
+  }
+
   switch (command.toLowerCase()) {
+    case "/help":
+    case "/commands":
+      sendCommandHelp(client, state);
+      return;
     case "/join":
       joinRoom(client, state, argument);
       return;
@@ -201,17 +428,31 @@ function handleChatCommand(client, state, commandText) {
       }
       const previous = state.name;
       state.name = name;
-      sendChat(client, { type: "profile", name: state.name, color: state.color, status: state.status });
+      sendProfile(client, state);
       if (state.room) {
-        postRoomMessage(state.room, state, `${previous} is now ${state.name}.`, null, true);
+        systemNotice(state.room, `${previous} is now ${state.name}.`);
         broadcastMembers(state.room);
       }
       return;
     }
     case "/status": {
       state.status = sanitizeText(argument, 40) || "Online";
-      sendChat(client, { type: "profile", name: state.name, color: state.color, status: state.status });
+      sendProfile(client, state);
       if (state.room) broadcastMembers(state.room);
+      return;
+    }
+    case "/avatar": {
+      const avatar = safeImageURL(argument);
+      if (argument && !avatar) return sendChat(client, { type: "error", message: "Avatar must be a valid HTTP or HTTPS image URL." });
+      state.avatarUrl = avatar;
+      refreshUser(state);
+      return;
+    }
+    case "/banner": {
+      const banner = safeBanner(argument);
+      if (argument && !banner) return sendChat(client, { type: "error", message: "Banner must be an HTTP/HTTPS image URL or a safe two-color gradient." });
+      state.bannerUrl = banner;
+      refreshUser(state);
       return;
     }
     case "/shrug":
@@ -233,17 +474,169 @@ function handleChatCommand(client, state, commandText) {
     case "/clear":
       sendChat(client, { type: "clear" });
       return;
+    case "/lock":
+    case "/unlock": {
+      if (!canModerate(state)) return denyStaff();
+      if (!state.room) return;
+      const locked = commandName === "/lock";
+      if (locked) lockedRooms.add(state.room);
+      else lockedRooms.delete(state.room);
+      systemNotice(state.room, `${state.name} ${locked ? "locked" : "unlocked"} this channel.`);
+      broadcastRoom(state.room, { type: "room-settings", locked, slowmode: slowModes.get(state.room) || 0 });
+      return;
+    }
+    case "/slowmode": {
+      if (!canModerate(state)) return denyStaff();
+      if (!state.room) return;
+      const seconds = Math.max(0, Math.min(3_600, Number.parseInt(argument, 10) || 0));
+      if (seconds) slowModes.set(state.room, seconds);
+      else slowModes.delete(state.room);
+      systemNotice(state.room, `${state.name} set slowmode to ${seconds}s.`);
+      broadcastRoom(state.room, { type: "room-settings", locked: lockedRooms.has(state.room), slowmode: seconds });
+      return;
+    }
+    case "/purge": {
+      if (!canModerate(state)) return denyStaff();
+      if (!state.room) return;
+      const room = getRoom(state.room);
+      const requested = argument ? Number.parseInt(argument, 10) : room.history.length;
+      if (argument && (!Number.isFinite(requested) || requested < 1)) return usage("/purge [count]");
+      const count = Math.min(requested, room.history.length);
+      const removed = room.history.splice(Math.max(0, room.history.length - count), count);
+      broadcastRoom(state.room, { type: "purge", messageIds: removed.map((message) => message.id) });
+      systemNotice(state.room, `${state.name} purged ${count} message${count === 1 ? "" : "s"}.`);
+      return;
+    }
+    case "/announce": {
+      if (state.role !== "owner") return denyOwner();
+      if (!argument) return usage("/announce <message>");
+      broadcastAll({ type: "announcement", message: sanitizeText(argument, 500), by: state.name, timestamp: Date.now() });
+      return;
+    }
+    case "/kick":
+    case "/timeout":
+    case "/untimeout":
+    case "/ban":
+    case "/unban": {
+      if (!canModerate(state)) return denyStaff();
+      if (commandName === "/unban") {
+        const key = keyFor(argument);
+        const record = banRecords.get(key);
+        if (!record) return sendChat(client, { type: "error", message: "No matching ban was found." });
+        for (const bannedKey of record.keys) {
+          banRecords.delete(bannedKey);
+          bannedUsers.delete(bannedKey);
+        }
+        bannedUsers.delete(record.identity);
+        if (![...new Set([...banRecords.values()])].some((entry) => entry.ip === record.ip)) bannedIPs.delete(record.ip);
+        broadcastAll({ type: "moderation", message: `[MOD] ${argument} was unbanned by ${state.name}.` });
+        return;
+      }
+      if (commandName === "/untimeout") {
+        const target = findUser(argument);
+        if (!target) return sendChat(client, { type: "error", message: "That user is not online." });
+        timedOutUsers.delete(target.identity);
+        sendChat(target.client, { type: "timeout-clear" });
+        if (target.room) systemNotice(target.room, `${target.name}'s timeout was lifted by ${state.name}.`);
+        return;
+      }
+      const parts = argument.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+      if (!parts) return usage(`${commandName} <username>${commandName === "/timeout" ? " [minutes]" : " [reason]"}`);
+      const target = findUser(parts[1]);
+      if (!target) return sendChat(client, { type: "error", message: "That user is not online." });
+      if (!canModerateTarget(state, target)) return sendChat(client, { type: "error", message: "You cannot moderate a user with equal or higher privileges." });
+      const remainder = parts[2] || "";
+      if (commandName === "/timeout") {
+        const timeoutArgs = remainder.match(/^(?:(\d{1,5})\s*)?([\s\S]*)$/);
+        const minutes = Math.max(1, Math.min(10_080, Number(timeoutArgs?.[1]) || 5));
+        const reason = sanitizeText(timeoutArgs?.[2], 160);
+        const until = Date.now() + minutes * 60_000;
+        timedOutUsers.set(target.identity, until);
+        sendChat(target.client, { type: "timeout", until, reason });
+        if (target.room) systemNotice(target.room, `[MOD] ${target.name} was timed out by ${state.name} for ${minutes}m${reason ? `: ${reason}` : ""}.`);
+        return;
+      }
+      if (commandName === "/kick") {
+        const reason = sanitizeText(remainder, 160);
+        if (target.room) systemNotice(target.room, `[MOD] ${target.name} was kicked by ${state.name}${reason ? `: ${reason}` : ""}.`);
+        sendChat(target.client, { type: "error", message: `You were kicked by ${state.name}${reason ? `: ${reason}` : ""}.` });
+        target.client.close(4001, "Kicked");
+        return;
+      }
+      const reason = sanitizeText(remainder, 160);
+      const keys = new Set([keyFor(target.handle), keyFor(target.name)].filter(Boolean));
+      const record = { identity: target.identity, ip: target.ip, keys };
+      bannedUsers.add(target.identity);
+      for (const key of keys) {
+        bannedUsers.add(key);
+        banRecords.set(key, record);
+      }
+      if (target.ip) bannedIPs.add(target.ip);
+      const log = `[MOD] ${target.name} was banned by ${state.name}${reason ? `: ${reason}` : ""}.`;
+      broadcastAll({ type: "moderation", message: log });
+      sendChat(target.client, { type: "error", message: `You were banned by ${state.name}${reason ? `: ${reason}` : ""}.` });
+      target.client.close(4003, "Banned");
+      return;
+    }
+    case "/mod":
+    case "/unmod":
+    case "/badge":
+    case "/nickforce":
+    case "/ghost": {
+      if (state.role !== "owner") return denyOwner();
+      const [targetName, ...rest] = argument.split(/\s+/);
+      if (!targetName) return usage(`${commandName} <username>${commandName === "/badge" ? " <label>" : ""}`);
+      const target = findUser(targetName);
+      if (!target) return sendChat(client, { type: "error", message: "That user is not online." });
+      if (!canModerateTarget(state, target)) return sendChat(client, { type: "error", message: "You cannot manage a user with equal or higher privileges." });
+      const value = rest.join(" ").trim();
+      if (commandName === "/mod" || commandName === "/unmod") {
+        if (target.identity === state.identity) return sendChat(client, { type: "error", message: "You cannot change your own Owner role." });
+        if (commandName === "/mod") mods.add(target.identity);
+        else mods.delete(target.identity);
+        refreshUser(target);
+        if (target.room) systemNotice(target.room, `${target.name} was ${commandName === "/mod" ? "promoted to Mod" : "removed as Mod"} by ${state.name}.`);
+      } else if (commandName === "/badge") {
+        const label = sanitizeText(value, 24);
+        if (!label) return usage("/badge <username> <label>");
+        const badge = { label, color: hashColor(label) };
+        customBadges.set(target.identity, badge);
+        target.badge = badge;
+        refreshUser(target);
+      } else if (commandName === "/nickforce") {
+        const name = sanitizeText(value, 24);
+        if (!name) return usage("/nickforce <username> <new_name>");
+        const previous = target.name;
+        target.name = name;
+        refreshUser(target);
+        if (target.room) systemNotice(target.room, `${previous}'s name was changed to ${name} by ${state.name}.`);
+      } else {
+        ghostedUsers.set(target.identity, Date.now() + 60_000);
+        sendChat(target.client, { type: "ghost", until: Date.now() + 60_000 });
+        if (target.room) systemNotice(target.room, `${target.name} vanished into the static for 60 seconds.`);
+      }
+      return;
+    }
     default:
-      sendChat(client, { type: "error", message: `Unknown command: ${command}` });
+      sendChat(client, { type: "error", message: `Unknown command: ${command}. Try /help.` });
   }
 }
 
-chatSockets.on("connection", (client) => {
+chatSockets.on("connection", (client, request) => {
   const state = {
     id: randomUUID(),
+    identity: randomUUID(),
+    identityLocked: false,
+    client,
+    ip: request.socket.remoteAddress || "",
     name: "Wanderer",
+    handle: `user-${randomUUID().slice(0, 6)}`,
     color: "#f0445e",
     status: "Online",
+    avatarUrl: "",
+    bannerUrl: "",
+    role: "",
+    badge: null,
     room: null,
     messageTimes: [],
     lastTyping: 0,
@@ -262,19 +655,40 @@ chatSockets.on("connection", (client) => {
     if (!data || typeof data.type !== "string") return;
 
     if (data.type === "join") {
+      if (!state.identityLocked) {
+        if (/^[a-f0-9-]{32,36}$/i.test(data.identity || "")) state.identity = data.identity;
+        state.identityLocked = true;
+        state.role = roleForIdentity(state.identity);
+        state.badge = customBadges.get(state.identity) || null;
+      }
       state.name = sanitizeText(data.name, 24) || "Wanderer";
+      const requestedHandle = sanitizeHandle(data.handle);
+      if (requestedHandle && ![...clientState.values()].some((entry) => entry !== state && entry.handle === requestedHandle)) {
+        state.handle = requestedHandle;
+      }
       state.color = /^#[0-9a-f]{6}$/i.test(data.color) ? data.color : "#f0445e";
       state.status = sanitizeText(data.status, 40) || "Online";
+      state.avatarUrl = safeImageURL(data.avatarUrl);
+      state.bannerUrl = safeBanner(data.bannerUrl);
       joinRoom(client, state, data.room || "general");
+      refreshUser(state);
+      timeoutNotice(client, state);
     } else if (data.type === "profile") {
       const previousName = state.name;
       state.name = sanitizeText(data.name, 24) || state.name;
+      const requestedHandle = sanitizeHandle(data.handle);
+      if (requestedHandle && ![...clientState.values()].some((entry) => entry !== state && entry.handle === requestedHandle)) {
+        state.handle = requestedHandle;
+      }
       state.color = /^#[0-9a-f]{6}$/i.test(data.color) ? data.color : state.color;
       state.status = sanitizeText(data.status, 40) || "Online";
+      state.avatarUrl = safeImageURL(data.avatarUrl);
+      state.bannerUrl = safeBanner(data.bannerUrl);
       if (state.room) {
-        if (previousName !== state.name) postRoomMessage(state.room, state, `${previousName} is now ${state.name}.`, null, true);
+        if (previousName !== state.name) systemNotice(state.room, `${previousName} is now ${state.name}.`);
         broadcastMembers(state.room);
       }
+      sendProfile(client, state);
     } else if (data.type === "command") {
       handleChatCommand(client, state, data.text);
     } else if (data.type === "message") {
@@ -284,7 +698,7 @@ chatSockets.on("connection", (client) => {
         handleChatCommand(client, state, text);
         return;
       }
-      sendRateLimitedMessage(client, state, text, data.replyTo);
+      sendRateLimitedMessage(client, state, text, data.replyTo, data.attachment);
     } else if (data.type === "typing") {
       if (!state.room) return;
       const now = Date.now();
@@ -300,7 +714,7 @@ chatSockets.on("connection", (client) => {
       }
       broadcastRoom(state.room, { type: "typing", userId: state.id, name: state.name, active: Boolean(data.active) }, client);
     } else if (data.type === "reaction") {
-      if (!state.room || !ALLOWED_REACTIONS.has(data.emoji)) return;
+      if (!state.room || !ALLOWED_REACTIONS.has(data.emoji) || timeoutNotice(client, state)) return;
       const room = chatRooms.get(state.room);
       const message = room?.history.find((entry) => entry.id === data.messageId);
       if (!message) return;
@@ -311,6 +725,27 @@ chatSockets.on("connection", (client) => {
       if (reactions.size) message.reactions[data.emoji] = [...reactions];
       else delete message.reactions[data.emoji];
       broadcastRoom(state.room, { type: "reaction", messageId: message.id, reactions: message.reactions });
+    } else if (data.type === "edit") {
+      if (!state.room || timeoutNotice(client, state)) return;
+      const room = chatRooms.get(state.room);
+      const message = room?.history.find((entry) => entry.id === data.messageId);
+      if (!message || (message.userId !== state.id && !isStaff(state)) || message.system) return;
+      const text = sanitizeText(data.text, 1_000);
+      if (!text) return;
+      message.text = text;
+      message.edited = true;
+      broadcastRoom(state.room, { type: "edit", message });
+    } else if (data.type === "delete") {
+      if (!state.room || timeoutNotice(client, state)) return;
+      const room = chatRooms.get(state.room);
+      const index = room?.history.findIndex((entry) => entry.id === data.messageId) ?? -1;
+      if (index < 0) return;
+      const [message] = room.history.splice(index, 1);
+      if (message.userId !== state.id && !isStaff(state)) {
+        room.history.splice(index, 0, message);
+        return;
+      }
+      broadcastRoom(state.room, { type: "delete", messageId: message.id });
     }
   });
 
@@ -348,6 +783,11 @@ server.on("upgrade", (request, socket, head) => {
     return;
   }
   if (pathname === "/chat-ws") {
+    if (bannedIPs.has(request.socket.remoteAddress || "")) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     chatSockets.handleUpgrade(request, socket, head, (client) => {
       chatSockets.emit("connection", client, request);
     });

@@ -16,6 +16,8 @@ const chat = {
   socket: null,
   room: "general",
   selfId: "",
+  selfRole: "",
+  selfIdentity: "",
   users: [],
   serverRooms: [],
   messages: [],
@@ -30,15 +32,32 @@ const chat = {
   soundContext: null,
 };
 const DEFAULT_ROOMS = [
-  { id: "general", topic: "A place for everyone to hang out." },
-  { id: "games", topic: "High scores, game nights, and friendly competition." },
-  { id: "links", topic: "Drop something worth a click." },
-  { id: "off-topic", topic: "The conversation goes wherever it goes." },
+  { id: "general", topic: "A place for everyone to hang out.", category: "social" },
+  { id: "introductions", topic: "Meet the community and say hello.", category: "social" },
+  { id: "art", topic: "Share what you make.", category: "social" },
+  { id: "music", topic: "Sounds, playlists, and new discoveries.", category: "social" },
+  { id: "rules", topic: "The community guidelines.", category: "info" },
+  { id: "announcements", topic: "Official community announcements.", category: "info" },
+  { id: "updates", topic: "The latest Nightmare updates.", category: "info" },
+  { id: "help", topic: "Get help from the community.", category: "support" },
+  { id: "games", topic: "High scores, game nights, and friendly competition.", category: "messages" },
+  { id: "links", topic: "Drop something worth a click.", category: "messages" },
+  { id: "off-topic", topic: "The conversation goes wherever it goes.", category: "messages" },
 ];
 const CHAT_REACTIONS = ["🔥", "😂", "👍", "💀"];
 const CHAT_COLORS = ["#f0445e", "#a176ff", "#42d9b5", "#ffbd59", "#6aa8ff", "#ff7edb"];
 let typingStopTimer = null;
 let typingIndicatorTimer = null;
+let timeoutTicker = null;
+let activeAnnouncement = "";
+const gifPresets = [
+  { label: "Hype", emoji: "🚀", url: "https://media.giphy.com/media/5GoVLqeAOo6PK/giphy.gif" },
+  { label: "Laugh", emoji: "😂", url: "https://media.giphy.com/media/10JhviFuU2gWD6/giphy.gif" },
+  { label: "Clap", emoji: "👏", url: "https://media.giphy.com/media/l0HlQ7LRalQqdWfao/giphy.gif" },
+  { label: "Wow", emoji: "😮", url: "https://media.giphy.com/media/udmx3pgdiD7tm/giphy.gif" },
+  { label: "Dance", emoji: "🕺", url: "https://media.giphy.com/media/l0MYt5jPR6QX5pnqM/giphy.gif" },
+  { label: "Love", emoji: "💜", url: "https://media.giphy.com/media/MDJ9IbxxvDUQM/giphy.gif" },
+];
 const engines = {
   google: (query) => `https://google.com/search?q=${encodeURIComponent(query)}`,
   duckduckgo: (query) => `https://duckduckgo.com/?q=${encodeURIComponent(query)}`,
@@ -80,6 +99,19 @@ function writeSetting(key, value) {
   } catch (error) {
     console.warn(`Could not save ${key} to local storage:`, error);
   }
+}
+
+function chatIdentity() {
+  let identity = readSetting("nightmare-chat-identity", "");
+  if (!/^[a-f0-9-]{32,36}$/i.test(identity)) {
+    identity = globalThis.crypto?.randomUUID?.() ||
+      "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (character) => {
+        const random = Math.random() * 16 | 0;
+        return (character === "x" ? random : (random & 3) | 8).toString(16);
+      });
+    writeSetting("nightmare-chat-identity", identity);
+  }
+  return identity;
 }
 
 function currentTab() {
@@ -525,10 +557,16 @@ function chatSend(payload) {
 }
 
 function chatProfile() {
+  const identity = chatIdentity();
+  const defaultHandle = `user-${identity.replace(/-/g, "").slice(0, 6)}`;
   return {
     name: readSetting("nightmare-chat-name", "Wanderer").slice(0, 24) || "Wanderer",
+    handle: readSetting("nightmare-chat-handle", defaultHandle).replace(/^@/, "").slice(0, 24) || defaultHandle,
     color: /^#[0-9a-f]{6}$/i.test(readSetting("nightmare-chat-color", "#f0445e")) ? readSetting("nightmare-chat-color", "#f0445e") : "#f0445e",
     status: readSetting("nightmare-chat-status", "Online").slice(0, 40) || "Online",
+    avatarUrl: readSetting("nightmare-chat-avatar", "").slice(0, 500),
+    bannerUrl: readSetting("nightmare-chat-banner", "").slice(0, 500),
+    identity,
   };
 }
 
@@ -542,7 +580,36 @@ function updateProfileDisplay() {
   avatar.textContent = profileInitial(profile.name);
   avatar.style.setProperty("--user-color", profile.color);
   document.querySelector("#profile-name").textContent = profile.name;
-  document.querySelector("#profile-status").textContent = profile.status;
+  document.querySelector("#profile-handle").textContent = `@${profile.handle}`;
+  avatar.style.backgroundImage = safeCssImage(profile.avatarUrl);
+  const roleSlot = document.querySelector("#profile-role");
+  roleSlot.replaceChildren();
+  const role = makeRolePill(chat.selfRole, null);
+  if (role) roleSlot.append(role);
+}
+
+function safeCssImage(value) {
+  try {
+    const url = new URL(value);
+    return ["https:", "http:"].includes(url.protocol) ? `url("${url.href.replace(/["\\]/g, "")}")` : "";
+  } catch {
+    return "";
+  }
+}
+
+function safeImageUrl(value) {
+  if (/^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/=]{1,12000}$/i.test(value || "")) return value;
+  try {
+    const url = new URL(value);
+    return ["https:", "http:"].includes(url.protocol) ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
+function safeProfileBanner(value) {
+  if (/^linear-gradient\((?:135|145|90)deg,\s*#[0-9a-f]{6},\s*#[0-9a-f]{6}\)$/i.test(value || "")) return value;
+  return safeCssImage(value);
 }
 
 function customChatRooms() {
@@ -567,10 +634,17 @@ function allChatRooms() {
 }
 
 function renderChatChannels() {
-  const nav = document.querySelector("#chat-channels");
-  nav.replaceChildren();
+  const navs = {
+    messages: document.querySelector("#chat-messages-channels"),
+    info: document.querySelector("#chat-info-channels"),
+    social: document.querySelector("#chat-social-channels"),
+    support: document.querySelector("#chat-support-channels"),
+  };
+  Object.values(navs).forEach((nav) => nav.replaceChildren());
   const rooms = allChatRooms();
   for (const room of rooms) {
+    const category = room.category || "messages";
+    const nav = navs[category] || navs.messages;
     const button = document.createElement("button");
     button.type = "button";
     button.className = "chat-channel";
@@ -584,7 +658,15 @@ function renderChatChannels() {
     count.className = "channel-member-count";
     const memberCount = room.id === chat.room ? chat.users.length : 0;
     count.textContent = memberCount ? String(memberCount) : "";
-    button.append(name, count);
+    if (["rules", "announcements", "updates"].includes(room.id)) {
+      const lock = document.createElement("span");
+      lock.className = "channel-lock";
+      lock.textContent = "⌑";
+      lock.title = "Owner posts only";
+      button.append(name, lock, count);
+    } else {
+      button.append(name, count);
+    }
     button.addEventListener("click", () => joinChatRoom(room.id));
     nav.append(button);
   }
@@ -597,12 +679,14 @@ function joinChatRoom(name) {
   chat.room = cleanName;
   chat.messages = [];
   chat.users = [];
+  chat.locked = false;
+  chat.slowmode = 0;
   chat.typingUsers.clear();
   chat.replyTo = null;
   document.querySelector("#active-channel-name").textContent = cleanName;
   const room = allChatRooms().find((entry) => entry.id === cleanName);
   document.querySelector("#active-channel-topic").textContent = room?.topic || "A room made by the community.";
-  document.querySelector("#chat-input").placeholder = `Message #${cleanName}`;
+  updateComposerPermissions();
   document.querySelector("#typing-indicator").textContent = "";
   updateReplyPreview();
   renderChatChannels();
@@ -625,36 +709,133 @@ function createChatRoom() {
 }
 
 function renderMembers() {
-  const members = document.querySelector("#member-list");
-  members.replaceChildren();
-  const users = chat.users;
-  document.querySelector("#online-count").textContent = String(users.length);
-  document.querySelector("#members-online-count").textContent = String(users.length);
-  document.querySelector("#members-empty").hidden = users.length > 0;
-  for (const user of users) {
-    const row = document.createElement("div");
-    row.className = "member-row";
-    const avatar = document.createElement("span");
-    avatar.className = "member-avatar";
-    avatar.style.setProperty("--user-color", user.color || "#f0445e");
-    avatar.textContent = profileInitial(user.name);
-    const detail = document.createElement("span");
-    detail.className = "member-detail";
-    const name = document.createElement("b");
-    name.textContent = user.name;
-    name.style.color = user.color || "";
-    const status = document.createElement("small");
-    status.textContent = user.status || "Online";
-    detail.append(name, status);
-    row.append(avatar, detail);
-    if (user.id === chat.selfId) row.classList.add("member-self");
-    members.append(row);
+  const owners = chat.users.filter((user) => user.role === "owner");
+  const mods = chat.users.filter((user) => user.role === "mod");
+  const regulars = chat.users.filter((user) => !["owner", "mod"].includes(user.role));
+  const ownerList = document.querySelector("#owner-list");
+  const modList = document.querySelector("#mods-list");
+  const onlineList = document.querySelector("#member-list");
+  ownerList.replaceChildren(...owners.map((user) => createMemberCard(user)));
+  modList.replaceChildren(...mods.map((user) => createMemberCard(user)));
+  onlineList.replaceChildren(...regulars.map((user) => createMemberCard(user)));
+  document.querySelector("#owner-count").textContent = String(owners.length);
+  document.querySelector("#mods-count").textContent = String(mods.length);
+  document.querySelector("#members-online-count").textContent = String(chat.users.length);
+  document.querySelector("#online-count").textContent = String(chat.users.length);
+  document.querySelector("#members-empty").hidden = chat.users.length > 0;
+  const self = chat.users.find((user) => user.id === chat.selfId);
+  if (self) {
+    chat.selfRole = self.role || "";
+    updateChatProfile(self);
+    updateComposerPermissions();
   }
   renderChatChannels();
 }
 
+function createMemberCard(user) {
+  const card = document.createElement("article");
+  card.className = `member-card${user.id === chat.selfId ? " member-self" : ""}`;
+  const banner = document.createElement("div");
+  banner.className = "member-banner";
+  const background = safeProfileBanner(user.bannerUrl || "");
+  if (background) banner.style.backgroundImage = background;
+  const body = document.createElement("div");
+  body.className = "member-card-body";
+  const avatarWrap = document.createElement("div");
+  avatarWrap.className = "member-avatar-wrap";
+  const avatar = document.createElement("span");
+  avatar.className = "member-avatar";
+  avatar.style.setProperty("--user-color", user.color || "#f0445e");
+  avatar.textContent = profileInitial(user.name);
+  avatar.style.backgroundImage = safeCssImage(user.avatarUrl || "");
+  const dot = document.createElement("i");
+  dot.className = "online-dot";
+  avatarWrap.append(avatar, dot);
+  const info = document.createElement("div");
+  info.className = "member-detail";
+  const nameLine = document.createElement("div");
+  nameLine.className = "member-name-line";
+  const name = document.createElement("b");
+  name.textContent = user.name || "Wanderer";
+  name.style.color = user.color || "";
+  const handle = document.createElement("small");
+  handle.textContent = `@${user.handle || "wanderer"}`;
+  nameLine.append(name, handle);
+  const badges = document.createElement("div");
+  badges.className = "member-badges";
+  const role = makeRolePill(user.role, user.badge);
+  if (role) badges.append(role);
+  const status = document.createElement("small");
+  status.className = "member-status";
+  status.textContent = user.status || "Online";
+  info.append(nameLine, badges, status);
+  body.append(avatarWrap, info);
+  card.append(banner, body);
+  if (chat.selfRole && user.id !== chat.selfId &&
+      !(chat.selfRole === "mod" && ["owner", "mod"].includes(user.role))) {
+    card.classList.add("member-moderatable");
+    const actions = moderationActions(user.handle);
+    card.append(actions);
+    card.addEventListener("click", (event) => {
+      if (event.target.closest(".member-moderation")) return;
+      card.classList.toggle("show-actions");
+    });
+  }
+  return card;
+}
+
+function makeRolePill(role, customBadge) {
+  if (customBadge?.label) {
+    const pill = document.createElement("span");
+    pill.className = "role-pill custom-role-pill";
+    pill.textContent = customBadge.label;
+    pill.style.setProperty("--role-color", customBadge.color || "#a77bff");
+    return pill;
+  }
+  if (!role) return null;
+  const pill = document.createElement("span");
+  pill.className = `role-pill role-${role}`;
+  pill.textContent = role === "owner" ? "OWNER" : role === "mod" ? "MOD" : "NIGHTMARE+";
+  return pill;
+}
+
+function moderationActions(handle) {
+  const actions = document.createElement("div");
+  actions.className = "member-moderation";
+  const controls = [
+    ["timeout", "1m", `/timeout @${handle} 1`],
+    ["timeout", "5m", `/timeout @${handle} 5`],
+    ["timeout", "1h", `/timeout @${handle} 60`],
+    ["kick", "Kick", `/kick @${handle}`],
+    ["ban", "Ban", `/ban @${handle}`],
+  ];
+  for (const [, label, command] of controls) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      chatSend({ type: "command", text: command });
+    });
+    actions.append(button);
+  }
+  return actions;
+}
+
+function updateComposerPermissions() {
+  const readOnly = ["rules", "announcements", "updates"].includes(chat.room) && chat.selfRole !== "owner";
+  const locked = chat.locked && !["owner", "mod"].includes(chat.selfRole);
+  const restricted = readOnly || locked;
+  const input = document.querySelector("#chat-input");
+  input.disabled = restricted;
+  input.placeholder = readOnly ? "Only the Owner can post in this channel"
+    : locked ? "This channel is locked to staff"
+      : `Message #${chat.room}${chat.slowmode ? ` · ${chat.slowmode}s slowmode` : ""}`;
+  document.querySelector("#chat-composer").classList.toggle("read-only", restricted);
+}
+
 function formatMessageTime(timestamp) {
-  return new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(timestamp));
+  return new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(timestamp));
 }
 
 function renderChatFeed() {
@@ -673,6 +854,7 @@ function renderChatFeed() {
       avatar.className = "message-avatar";
       avatar.style.setProperty("--user-color", message.color || "#a8a6b2");
       avatar.textContent = profileInitial(message.name);
+      avatar.style.backgroundImage = safeCssImage(message.avatarUrl || "");
       item.append(avatar);
     } else {
       const spacer = document.createElement("div");
@@ -692,7 +874,20 @@ function renderChatFeed() {
       time.className = "message-time";
       time.dateTime = new Date(message.timestamp).toISOString();
       time.textContent = formatMessageTime(message.timestamp);
-      header.append(author, time);
+      header.append(author);
+      const handle = document.createElement("span");
+      handle.className = "message-handle";
+      handle.textContent = `@${message.handle || "wanderer"}`;
+      header.append(handle);
+      const role = makeRolePill(message.role, message.badge);
+      if (role) header.append(role);
+      header.append(time);
+      if (message.edited) {
+        const edited = document.createElement("span");
+        edited.className = "edited-tag";
+        edited.textContent = "(edited)";
+        header.append(edited);
+      }
       body.append(header);
     }
     if (message.replyTo?.text) {
@@ -707,6 +902,14 @@ function renderChatFeed() {
     content.className = "message-content";
     content.textContent = message.text;
     body.append(content);
+    if (message.attachment) {
+      const image = document.createElement("img");
+      image.className = "message-attachment";
+      image.src = safeImageUrl(message.attachment);
+      image.alt = "Shared chat image";
+      image.loading = "lazy";
+      body.append(image);
+    }
     const reactions = document.createElement("div");
     reactions.className = "message-reactions";
     for (const [emoji, users] of Object.entries(message.reactions || {})) {
@@ -737,6 +940,31 @@ function renderChatFeed() {
         react.textContent = emoji;
         react.addEventListener("click", () => chatSend({ type: "reaction", messageId: message.id, emoji }));
         actions.append(react);
+      }
+      if (message.userId === chat.selfId) {
+        const edit = document.createElement("button");
+        edit.type = "button";
+        edit.title = "Edit message";
+        edit.textContent = "✎";
+        edit.addEventListener("click", () => {
+          const replacement = window.prompt("Edit message", message.text);
+          if (replacement !== null) chatSend({ type: "edit", messageId: message.id, text: replacement });
+        });
+        actions.append(edit);
+      }
+      if (message.userId === chat.selfId || chat.selfRole) {
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.title = "Delete message";
+        remove.textContent = "⌫";
+        remove.addEventListener("click", () => {
+          if (window.confirm("Delete this message?")) chatSend({ type: "delete", messageId: message.id });
+        });
+        actions.append(remove);
+      }
+      if (chat.selfRole && message.userId !== chat.selfId &&
+          !(chat.selfRole === "mod" && ["owner", "mod"].includes(message.role))) {
+        actions.append(moderationActions(message.handle || message.name));
       }
       item.append(actions);
     }
@@ -782,7 +1010,8 @@ function updateUnreadBadge() {
 }
 
 function playChatSound() {
-  if (readSetting("nightmare-chat-sound", "true") !== "true") return;
+  if (readSetting("nightmare-chat-sound", "true") !== "true" ||
+      readSetting("nightmare-chat-deafened", "false") === "true") return;
   try {
     const AudioContext = window.AudioContext || window.webkitAudioContext;
     if (!AudioContext) return;
@@ -823,12 +1052,55 @@ function updateChatProfile(payload) {
     writeSetting("nightmare-chat-name", payload.name);
     if (/^#[0-9a-f]{6}$/i.test(payload.color || "")) writeSetting("nightmare-chat-color", payload.color);
     if (typeof payload.status === "string") writeSetting("nightmare-chat-status", payload.status);
+    if (typeof payload.handle === "string") writeSetting("nightmare-chat-handle", payload.handle);
+    if (typeof payload.avatarUrl === "string") writeSetting("nightmare-chat-avatar", payload.avatarUrl);
+    if (typeof payload.bannerUrl === "string") writeSetting("nightmare-chat-banner", payload.bannerUrl);
+    if (typeof payload.role === "string") chat.selfRole = payload.role;
     const avatar = document.querySelector("#profile-avatar");
     avatar.textContent = profileInitial(payload.name);
     document.querySelector("#profile-name").textContent = payload.name;
+    document.querySelector("#profile-handle").textContent = `@${payload.handle || "wanderer"}`;
     avatar.style.setProperty("--user-color", payload.color || "#f0445e");
-    document.querySelector("#profile-status").textContent = payload.status || "Online";
+    avatar.style.backgroundImage = safeCssImage(payload.avatarUrl || "");
+    const roleSlot = document.querySelector("#profile-role");
+    roleSlot.replaceChildren();
+    const role = makeRolePill(payload.role, payload.badge);
+    if (role) roleSlot.append(role);
+    updateComposerPermissions();
   }
+}
+
+function updateTimeoutBanner(until) {
+  clearInterval(timeoutTicker);
+  const banner = document.querySelector("#timeout-banner");
+  const draw = () => {
+    const seconds = Math.max(0, Math.ceil((until - Date.now()) / 1_000));
+    if (!seconds) {
+      banner.hidden = true;
+      clearInterval(timeoutTicker);
+      return;
+    }
+    banner.hidden = false;
+    banner.textContent = `You're timed out · ${Math.floor(seconds / 60)}m ${seconds % 60}s remaining`;
+  };
+  draw();
+  timeoutTicker = setInterval(draw, 1_000);
+}
+
+function appendPrivateChatLine(text) {
+  chat.messages.push({
+    id: `local-${Date.now()}-${Math.random()}`,
+    userId: "nightmare-local",
+    name: "Nightmare",
+    handle: "nightmare",
+    color: "#a8a6b2",
+    text,
+    timestamp: Date.now(),
+    system: true,
+    reactions: {},
+  });
+  chat.messages = chat.messages.slice(-50);
+  renderChatFeed();
 }
 
 function handleChatPayload(data) {
@@ -838,11 +1110,16 @@ function handleChatPayload(data) {
     chat.selfId = data.selfId;
     chat.messages = Array.isArray(data.history) ? data.history : [];
     chat.users = Array.isArray(data.users) ? data.users : [];
+    chat.locked = Boolean(data.locked);
+    chat.slowmode = Number(data.slowmode) || 0;
+    const self = chat.users.find((user) => user.id === chat.selfId);
+    chat.selfRole = self?.role || chat.selfRole;
     chat.typingUsers.clear();
     const room = allChatRooms().find((entry) => entry.id === chat.room);
     document.querySelector("#active-channel-name").textContent = chat.room;
-    document.querySelector("#active-channel-topic").textContent = room?.topic || "A room made by the community.";
-    document.querySelector("#chat-input").placeholder = `Message #${chat.room}`;
+    const flags = [chat.locked ? "locked" : "", chat.slowmode ? `${chat.slowmode}s slowmode` : ""].filter(Boolean);
+    document.querySelector("#active-channel-topic").textContent = flags.join(" · ") || room?.topic || "A room made by the community.";
+    updateComposerPermissions();
     renderChatChannels();
     renderMembers();
     renderChatFeed();
@@ -854,6 +1131,13 @@ function handleChatPayload(data) {
   } else if (data.type === "members") {
     chat.users = Array.isArray(data.users) ? data.users : [];
     renderMembers();
+  } else if (data.type === "room-settings") {
+    chat.locked = Boolean(data.locked);
+    chat.slowmode = Number(data.slowmode) || 0;
+    const flags = [chat.locked ? "locked" : "", chat.slowmode ? `${chat.slowmode}s slowmode` : ""].filter(Boolean);
+    const room = allChatRooms().find((entry) => entry.id === chat.room);
+    document.querySelector("#active-channel-topic").textContent = flags.join(" · ") || room?.topic || "A room made by the community.";
+    updateComposerPermissions();
   } else if (data.type === "message" && data.message) {
     chat.messages.push(data.message);
     chat.messages = chat.messages.slice(-50);
@@ -883,13 +1167,43 @@ function handleChatPayload(data) {
       message.reactions = data.reactions || {};
       renderChatFeed();
     }
+  } else if (data.type === "edit") {
+    const index = chat.messages.findIndex((entry) => entry.id === data.message?.id);
+    if (index !== -1) {
+      chat.messages[index] = data.message;
+      renderChatFeed();
+    }
+  } else if (data.type === "delete") {
+    chat.messages = chat.messages.filter((entry) => entry.id !== data.messageId);
+    renderChatFeed();
+  } else if (data.type === "purge") {
+    const ids = new Set(data.messageIds || []);
+    chat.messages = chat.messages.filter((entry) => !ids.has(entry.id));
+    renderChatFeed();
+  } else if (data.type === "announcement") {
+    activeAnnouncement = data.message || "";
+    document.querySelector("#announcement-text").textContent = `${data.by || "Nightmare"}: ${activeAnnouncement}`;
+    document.querySelector("#announcement-banner").hidden = !activeAnnouncement;
+  } else if (data.type === "moderation") {
+    appendPrivateChatLine(data.message || "[MOD] A moderation action occurred.");
+  } else if (data.type === "timeout") {
+    updateTimeoutBanner(Number(data.until));
+    if (data.reason) appendPrivateChatLine(`Timeout reason: ${data.reason}`);
+  } else if (data.type === "timeout-clear") {
+    clearInterval(timeoutTicker);
+    document.querySelector("#timeout-banner").hidden = true;
+    appendPrivateChatLine("Your timeout has been lifted.");
+  } else if (data.type === "help") {
+    appendPrivateChatLine((data.lines || []).join("\n"));
+  } else if (data.type === "ghost") {
+    appendPrivateChatLine(`The static fades in ${Math.max(1, Math.ceil((data.until - Date.now()) / 1_000))} seconds.`);
   } else if (data.type === "clear") {
     chat.messages = [];
     renderChatFeed();
   } else if (data.type === "profile") {
     updateChatProfile(data);
   } else if (data.type === "error") {
-    document.querySelector("#typing-indicator").textContent = data.message || "Chat error.";
+    appendPrivateChatLine(data.message || "Chat error.");
     clearTimeout(typingIndicatorTimer);
     typingIndicatorTimer = setTimeout(updateTypingIndicator, 3_000);
   }
@@ -923,10 +1237,10 @@ function connectChat() {
   socket.addEventListener("error", () => socket.close());
 }
 
-function sendChatComposer() {
+function sendChatComposer(attachment = "") {
   const input = document.querySelector("#chat-input");
   const text = input.value.trim();
-  if (!text || chat.socket?.readyState !== WebSocket.OPEN) return;
+  if ((!text && !attachment) || chat.socket?.readyState !== WebSocket.OPEN) return;
   if (text.startsWith("/")) {
     const [command, ...parts] = text.split(/\s+/);
     const argument = parts.join(" ").trim();
@@ -937,7 +1251,7 @@ function sendChatComposer() {
       chatSend({ type: "command", text });
     }
   } else {
-    chatSend({ type: "message", text, replyTo: chat.replyTo });
+    chatSend({ type: "message", text: text || "Shared an image", replyTo: chat.replyTo, attachment });
   }
   input.value = "";
   chat.replyTo = null;
@@ -950,6 +1264,18 @@ document.querySelector("#chat-close").addEventListener("click", () => setChatOpe
 document.querySelector("#create-room").addEventListener("click", createChatRoom);
 document.querySelector("#members-refresh").addEventListener("click", () => {
   if (chat.socket?.readyState === WebSocket.OPEN) chatSend({ type: "join", room: chat.room, ...chatProfile() });
+});
+document.querySelectorAll(".collapsible-category").forEach((button) => {
+  button.addEventListener("click", () => {
+    const expanded = button.getAttribute("aria-expanded") !== "true";
+    button.setAttribute("aria-expanded", String(expanded));
+    const group = button.closest(".channel-category-group");
+    const content = group.querySelector(".category-content");
+    if (content) content.hidden = !expanded;
+  });
+});
+document.querySelector("#dismiss-announcement").addEventListener("click", () => {
+  document.querySelector("#announcement-banner").hidden = true;
 });
 document.querySelector("#chat-composer").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -984,10 +1310,15 @@ document.querySelector("#pin-toggle").addEventListener("click", (event) => {
 document.querySelector("#profile-settings").addEventListener("click", () => {
   const profile = chatProfile();
   document.querySelector("#chat-display-name").value = profile.name;
+  document.querySelector("#chat-handle").value = profile.handle;
   document.querySelector("#chat-display-color").value = profile.color;
   document.querySelector("#chat-status").value = profile.status;
+  document.querySelector("#chat-avatar-url").value = profile.avatarUrl;
+  document.querySelector("#chat-banner-url").value = profile.bannerUrl;
   document.querySelector("#chat-sound").checked = readSetting("nightmare-chat-sound", "true") === "true";
   document.querySelector("#chat-stealth-setting").checked = readSetting("nightmare-chat-stealth", "false") === "true";
+  document.querySelector("#profile-mute").setAttribute("aria-pressed", String(readSetting("nightmare-chat-sound", "true") !== "true"));
+  document.querySelector("#profile-deafen").setAttribute("aria-pressed", readSetting("nightmare-chat-deafened", "false"));
   document.querySelector("#chat-profile-dialog").showModal();
 });
 document.querySelectorAll("[data-close-profile]").forEach((button) => {
@@ -995,20 +1326,34 @@ document.querySelectorAll("[data-close-profile]").forEach((button) => {
 });
 document.querySelector("#chat-profile-form").addEventListener("submit", (event) => {
   event.preventDefault();
+  const handle = document.querySelector("#chat-handle").value.trim().toLowerCase().replace(/^@/, "");
+  if (!/^[a-z0-9_.-]{1,24}$/.test(handle)) {
+    document.querySelector("#chat-handle").setCustomValidity("Use 1–24 letters, numbers, dots, underscores, or hyphens.");
+    document.querySelector("#chat-handle").reportValidity();
+    document.querySelector("#chat-handle").setCustomValidity("");
+    return;
+  }
   const profile = {
     name: document.querySelector("#chat-display-name").value.trim().slice(0, 24) || "Wanderer",
+    handle,
     color: document.querySelector("#chat-display-color").value,
     status: document.querySelector("#chat-status").value.trim().slice(0, 40) || "Online",
+    avatarUrl: document.querySelector("#chat-avatar-url").value.trim(),
+    bannerUrl: document.querySelector("#chat-banner-url").value.trim(),
   };
   writeSetting("nightmare-chat-name", profile.name);
+  writeSetting("nightmare-chat-handle", profile.handle);
   writeSetting("nightmare-chat-color", profile.color);
   writeSetting("nightmare-chat-status", profile.status);
+  writeSetting("nightmare-chat-avatar", profile.avatarUrl);
+  writeSetting("nightmare-chat-banner", profile.bannerUrl);
   writeSetting("nightmare-chat-sound", String(document.querySelector("#chat-sound").checked));
   writeSetting("nightmare-chat-stealth", String(document.querySelector("#chat-stealth-setting").checked));
   document.querySelector("#stealth-toggle").setAttribute("aria-pressed", String(document.querySelector("#chat-stealth-setting").checked));
   document.querySelector("#chat-workspace").classList.toggle("stealth-blur", document.querySelector("#chat-stealth-setting").checked);
   updateProfileDisplay();
   chatSend({ type: "profile", ...profile });
+  document.querySelector("#profile-mute").setAttribute("aria-pressed", String(!document.querySelector("#chat-sound").checked));
   document.querySelector("#chat-profile-dialog").close();
 });
 document.querySelector("#emoji-button").addEventListener("click", () => {
@@ -1020,6 +1365,85 @@ document.querySelector("#emoji-button").addEventListener("click", () => {
   input.setRangeText(emoji, start, end, "end");
   input.focus();
   input.dispatchEvent(new Event("input", { bubbles: true }));
+});
+document.querySelector("#attach-button").addEventListener("click", () => {
+  if (window.confirm("Choose OK to upload a small image (max 8 KB), or Cancel to embed an image URL.")) {
+    document.querySelector("#chat-image-upload").click();
+    return;
+  }
+  const url = window.prompt("Paste a direct HTTPS image URL (GIF, PNG, JPEG, or WebP):");
+  if (!url) return;
+  const safe = safeImageUrl(url.trim());
+  if (!safe || !/\.(?:png|jpe?g|gif|webp)(?:[?#].*)?$/i.test(safe)) {
+    appendPrivateChatLine("Use a direct image URL ending in .gif, .png, .jpg, or .webp.");
+    return;
+  }
+  sendChatComposer(safe);
+});
+document.querySelector("#chat-image-upload").addEventListener("change", (event) => {
+  const file = event.target.files?.[0];
+  event.target.value = "";
+  if (!file) return;
+  if (!/^image\/(?:png|jpeg|gif|webp)$/.test(file.type) || file.size > 8_000) {
+    appendPrivateChatLine("Choose a PNG, JPEG, GIF, or WebP image no larger than 8 KB.");
+    return;
+  }
+  const reader = new FileReader();
+  reader.addEventListener("load", () => {
+    const attachment = safeImageUrl(String(reader.result || ""));
+    if (attachment) sendChatComposer(attachment);
+    else appendPrivateChatLine("That image could not be embedded.");
+  });
+  reader.addEventListener("error", () => appendPrivateChatLine("Could not read that image file."));
+  reader.readAsDataURL(file);
+});
+function renderGifPicker() {
+  const picker = document.querySelector("#gif-picker");
+  const query = document.querySelector("#gif-search").value.trim().toLowerCase();
+  const results = document.querySelector("#gif-results");
+  results.replaceChildren();
+  for (const gif of gifPresets.filter((item) => `${item.label} ${item.emoji}`.toLowerCase().includes(query))) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "gif-result";
+    const image = document.createElement("img");
+    image.src = safeImageUrl(gif.url);
+    image.alt = `${gif.label} GIF`;
+    image.loading = "lazy";
+    const label = document.createElement("span");
+    label.textContent = `${gif.emoji} ${gif.label}`;
+    button.append(image, label);
+    button.addEventListener("click", () => {
+      if (chat.socket?.readyState === WebSocket.OPEN) {
+        chatSend({ type: "message", text: `${gif.emoji} ${gif.label}`, attachment: gif.url, replyTo: chat.replyTo });
+      }
+      picker.hidden = true;
+    });
+    results.append(button);
+  }
+  if (!results.childElementCount) results.innerHTML = '<p class="gif-empty">No curated reactions match.</p>';
+}
+document.querySelector("#gif-button").addEventListener("click", () => {
+  const picker = document.querySelector("#gif-picker");
+  picker.hidden = !picker.hidden;
+  if (!picker.hidden) {
+    document.querySelector("#gif-search").value = "";
+    renderGifPicker();
+    document.querySelector("#gif-search").focus();
+  }
+});
+document.querySelector("#gif-search").addEventListener("input", renderGifPicker);
+document.querySelector("#profile-mute").addEventListener("click", (event) => {
+  const muted = event.currentTarget.getAttribute("aria-pressed") !== "true";
+  event.currentTarget.setAttribute("aria-pressed", String(muted));
+  event.currentTarget.title = muted ? "Unmute notification sounds" : "Mute notification sounds";
+  writeSetting("nightmare-chat-sound", String(!muted));
+});
+document.querySelector("#profile-deafen").addEventListener("click", (event) => {
+  const deafened = event.currentTarget.getAttribute("aria-pressed") !== "true";
+  event.currentTarget.setAttribute("aria-pressed", String(deafened));
+  event.currentTarget.title = deafened ? "Enable notifications" : "Deafen notifications";
+  writeSetting("nightmare-chat-deafened", String(deafened));
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && chat.open && !settingsDialog.open &&
