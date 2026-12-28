@@ -12,6 +12,33 @@ const engineSelect = document.querySelector("#engine-select");
 const favicon = document.querySelector('link[rel="icon"]');
 const defaultFavicon = favicon.href;
 const tabs = [];
+const chat = {
+  socket: null,
+  room: "general",
+  selfId: "",
+  users: [],
+  serverRooms: [],
+  messages: [],
+  replyTo: null,
+  typingUsers: new Map(),
+  typingExpiry: new Map(),
+  typingTimer: null,
+  unread: 0,
+  open: false,
+  reconnectDelay: 500,
+  lastTypingSent: 0,
+  soundContext: null,
+};
+const DEFAULT_ROOMS = [
+  { id: "general", topic: "A place for everyone to hang out." },
+  { id: "games", topic: "High scores, game nights, and friendly competition." },
+  { id: "links", topic: "Drop something worth a click." },
+  { id: "off-topic", topic: "The conversation goes wherever it goes." },
+];
+const CHAT_REACTIONS = ["🔥", "😂", "👍", "💀"];
+const CHAT_COLORS = ["#f0445e", "#a176ff", "#42d9b5", "#ffbd59", "#6aa8ff", "#ff7edb"];
+let typingStopTimer = null;
+let typingIndicatorTimer = null;
 const engines = {
   google: (query) => `https://google.com/search?q=${encodeURIComponent(query)}`,
   duckduckgo: (query) => `https://duckduckgo.com/?q=${encodeURIComponent(query)}`,
@@ -493,6 +520,514 @@ function panic() {
   window.location.replace(safeUrl);
 }
 
+function chatSend(payload) {
+  if (chat.socket?.readyState === WebSocket.OPEN) chat.socket.send(JSON.stringify(payload));
+}
+
+function chatProfile() {
+  return {
+    name: readSetting("nightmare-chat-name", "Wanderer").slice(0, 24) || "Wanderer",
+    color: /^#[0-9a-f]{6}$/i.test(readSetting("nightmare-chat-color", "#f0445e")) ? readSetting("nightmare-chat-color", "#f0445e") : "#f0445e",
+    status: readSetting("nightmare-chat-status", "Online").slice(0, 40) || "Online",
+  };
+}
+
+function profileInitial(name) {
+  return [...(name || "N")].slice(0, 1).join("").toUpperCase();
+}
+
+function updateProfileDisplay() {
+  const profile = chatProfile();
+  const avatar = document.querySelector("#profile-avatar");
+  avatar.textContent = profileInitial(profile.name);
+  avatar.style.setProperty("--user-color", profile.color);
+  document.querySelector("#profile-name").textContent = profile.name;
+  document.querySelector("#profile-status").textContent = profile.status;
+}
+
+function customChatRooms() {
+  try {
+    const rooms = JSON.parse(localStorage.getItem("nightmare-chat-rooms") || "[]");
+    return Array.isArray(rooms)
+      ? rooms.filter((room) => room && /^[a-z0-9-]{1,24}$/.test(room.id) && !DEFAULT_ROOMS.some((known) => known.id === room.id))
+      : [];
+  } catch (error) {
+    console.warn("Could not read custom chat rooms:", error);
+    return [];
+  }
+}
+
+function allChatRooms() {
+  const rooms = new Map();
+  for (const room of [...DEFAULT_ROOMS, ...customChatRooms()]) rooms.set(room.id, room);
+  for (const name of chat.serverRooms) {
+    if (!rooms.has(name)) rooms.set(name, { id: name, topic: "A room made by the community." });
+  }
+  return [...rooms.values()];
+}
+
+function renderChatChannels() {
+  const nav = document.querySelector("#chat-channels");
+  nav.replaceChildren();
+  const rooms = allChatRooms();
+  for (const room of rooms) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "chat-channel";
+    button.classList.toggle("active", room.id === chat.room);
+    button.setAttribute("aria-current", room.id === chat.room ? "page" : "false");
+    button.innerHTML = '<span class="channel-hash">#</span>';
+    const name = document.createElement("span");
+    name.className = "channel-name";
+    name.textContent = room.id;
+    const count = document.createElement("span");
+    count.className = "channel-member-count";
+    const memberCount = room.id === chat.room ? chat.users.length : 0;
+    count.textContent = memberCount ? String(memberCount) : "";
+    button.append(name, count);
+    button.addEventListener("click", () => joinChatRoom(room.id));
+    nav.append(button);
+  }
+}
+
+function joinChatRoom(name) {
+  const cleanName = String(name || "").toLowerCase().trim().replace(/^#/, "")
+    .replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "").slice(0, 24);
+  if (!cleanName) return;
+  chat.room = cleanName;
+  chat.messages = [];
+  chat.users = [];
+  chat.typingUsers.clear();
+  chat.replyTo = null;
+  document.querySelector("#active-channel-name").textContent = cleanName;
+  const room = allChatRooms().find((entry) => entry.id === cleanName);
+  document.querySelector("#active-channel-topic").textContent = room?.topic || "A room made by the community.";
+  document.querySelector("#chat-input").placeholder = `Message #${cleanName}`;
+  document.querySelector("#typing-indicator").textContent = "";
+  updateReplyPreview();
+  renderChatChannels();
+  renderMembers();
+  renderChatFeed();
+  chatSend({ type: "join", room: cleanName, ...chatProfile() });
+  if (!DEFAULT_ROOMS.some((entry) => entry.id === cleanName) &&
+      !customChatRooms().some((entry) => entry.id === cleanName) &&
+      !chat.serverRooms.includes(cleanName)) {
+    const rooms = [...customChatRooms(), { id: cleanName, topic: "A room made by the community." }];
+    writeSetting("nightmare-chat-rooms", JSON.stringify(rooms));
+    renderChatChannels();
+  }
+}
+
+function createChatRoom() {
+  const value = window.prompt("Name your room (letters, numbers, and hyphens):");
+  if (!value) return;
+  joinChatRoom(value);
+}
+
+function renderMembers() {
+  const members = document.querySelector("#member-list");
+  members.replaceChildren();
+  const users = chat.users;
+  document.querySelector("#online-count").textContent = String(users.length);
+  document.querySelector("#members-online-count").textContent = String(users.length);
+  document.querySelector("#members-empty").hidden = users.length > 0;
+  for (const user of users) {
+    const row = document.createElement("div");
+    row.className = "member-row";
+    const avatar = document.createElement("span");
+    avatar.className = "member-avatar";
+    avatar.style.setProperty("--user-color", user.color || "#f0445e");
+    avatar.textContent = profileInitial(user.name);
+    const detail = document.createElement("span");
+    detail.className = "member-detail";
+    const name = document.createElement("b");
+    name.textContent = user.name;
+    name.style.color = user.color || "";
+    const status = document.createElement("small");
+    status.textContent = user.status || "Online";
+    detail.append(name, status);
+    row.append(avatar, detail);
+    if (user.id === chat.selfId) row.classList.add("member-self");
+    members.append(row);
+  }
+  renderChatChannels();
+}
+
+function formatMessageTime(timestamp) {
+  return new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(timestamp));
+}
+
+function renderChatFeed() {
+  const feed = document.querySelector("#chat-feed");
+  feed.replaceChildren();
+  let previous = null;
+  for (const message of chat.messages) {
+    const grouped = previous && !message.system && !previous.system &&
+      previous.userId === message.userId &&
+      message.timestamp - previous.timestamp < 5 * 60 * 1000;
+    const item = document.createElement("article");
+    item.className = `chat-message${grouped ? " grouped" : ""}${message.system ? " system-message" : ""}`;
+    item.dataset.messageId = message.id;
+    if (!grouped) {
+      const avatar = document.createElement("div");
+      avatar.className = "message-avatar";
+      avatar.style.setProperty("--user-color", message.color || "#a8a6b2");
+      avatar.textContent = profileInitial(message.name);
+      item.append(avatar);
+    } else {
+      const spacer = document.createElement("div");
+      spacer.className = "message-avatar-spacer";
+      item.append(spacer);
+    }
+    const body = document.createElement("div");
+    body.className = "message-body";
+    if (!grouped) {
+      const header = document.createElement("div");
+      header.className = "message-header";
+      const author = document.createElement("span");
+      author.className = "message-author";
+      author.textContent = message.name || "Wanderer";
+      author.style.color = message.color || "";
+      const time = document.createElement("time");
+      time.className = "message-time";
+      time.dateTime = new Date(message.timestamp).toISOString();
+      time.textContent = formatMessageTime(message.timestamp);
+      header.append(author, time);
+      body.append(header);
+    }
+    if (message.replyTo?.text) {
+      const quote = document.createElement("div");
+      quote.className = "message-quote";
+      quote.innerHTML = '<span>↳</span><b></b><span class="quote-text"></span>';
+      quote.querySelector("b").textContent = message.replyTo.name || "Wanderer";
+      quote.querySelector(".quote-text").textContent = message.replyTo.text;
+      body.append(quote);
+    }
+    const content = document.createElement("p");
+    content.className = "message-content";
+    content.textContent = message.text;
+    body.append(content);
+    const reactions = document.createElement("div");
+    reactions.className = "message-reactions";
+    for (const [emoji, users] of Object.entries(message.reactions || {})) {
+      const pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = "reaction-pill";
+      pill.classList.toggle("reacted", users.includes(chat.selfId));
+      pill.textContent = `${emoji} ${users.length}`;
+      pill.addEventListener("click", () => chatSend({ type: "reaction", messageId: message.id, emoji }));
+      reactions.append(pill);
+    }
+    if (reactions.childElementCount) body.append(reactions);
+    item.append(body);
+    if (!message.system) {
+      const actions = document.createElement("div");
+      actions.className = "message-actions";
+      const reply = document.createElement("button");
+      reply.type = "button";
+      reply.title = "Reply";
+      reply.setAttribute("aria-label", "Reply to message");
+      reply.textContent = "↶";
+      reply.addEventListener("click", () => setReply(message));
+      actions.append(reply);
+      for (const emoji of CHAT_REACTIONS) {
+        const react = document.createElement("button");
+        react.type = "button";
+        react.title = `React ${emoji}`;
+        react.textContent = emoji;
+        react.addEventListener("click", () => chatSend({ type: "reaction", messageId: message.id, emoji }));
+        actions.append(react);
+      }
+      item.append(actions);
+    }
+    feed.append(item);
+    previous = message;
+  }
+  requestAnimationFrame(() => { feed.scrollTop = feed.scrollHeight; });
+}
+
+function setReply(message) {
+  chat.replyTo = { id: message.id, name: message.name, text: message.text };
+  updateReplyPreview();
+  document.querySelector("#chat-input").focus();
+}
+
+function updateReplyPreview() {
+  const preview = document.querySelector("#reply-preview");
+  preview.hidden = !chat.replyTo;
+  if (chat.replyTo) {
+    const copy = preview.querySelector(".reply-preview-copy");
+    copy.replaceChildren();
+    const strong = document.createElement("b");
+    strong.textContent = `Replying to ${chat.replyTo.name}`;
+    const excerpt = document.createElement("span");
+    excerpt.textContent = chat.replyTo.text;
+    copy.append(strong, excerpt);
+  }
+}
+
+function updateTypingIndicator() {
+  const names = [...chat.typingUsers.values()];
+  const indicator = document.querySelector("#typing-indicator");
+  indicator.textContent = names.length
+    ? `${names.slice(0, 2).join(", ")}${names.length > 2 ? ` +${names.length - 2}` : ""} ${names.length === 1 ? "is" : "are"} typing…`
+    : "";
+}
+
+function updateUnreadBadge() {
+  const badge = document.querySelector("#chat-unread");
+  badge.hidden = chat.unread === 0;
+  badge.textContent = chat.unread > 99 ? "99+" : String(chat.unread);
+  document.querySelector("#chat-toggle").classList.toggle("has-unread", chat.unread > 0);
+}
+
+function playChatSound() {
+  if (readSetting("nightmare-chat-sound", "true") !== "true") return;
+  try {
+    const AudioContext = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContext) return;
+    chat.soundContext ||= new AudioContext();
+    if (chat.soundContext.state === "suspended") chat.soundContext.resume();
+    const oscillator = chat.soundContext.createOscillator();
+    const gain = chat.soundContext.createGain();
+    oscillator.type = "sine";
+    oscillator.frequency.value = 660;
+    gain.gain.setValueAtTime(0.035, chat.soundContext.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, chat.soundContext.currentTime + 0.12);
+    oscillator.connect(gain);
+    gain.connect(chat.soundContext.destination);
+    oscillator.start();
+    oscillator.stop(chat.soundContext.currentTime + 0.12);
+  } catch (error) {
+    console.debug("Chat notification sound unavailable:", error);
+  }
+}
+
+function setChatOpen(open) {
+  chat.open = open;
+  const workspace = document.querySelector("#chat-workspace");
+  workspace.classList.toggle("open", open);
+  workspace.setAttribute("aria-hidden", String(!open));
+  const button = document.querySelector("#chat-toggle");
+  button.setAttribute("aria-expanded", String(open));
+  if (open) {
+    chat.unread = 0;
+    updateUnreadBadge();
+    document.querySelector("#chat-input").focus();
+    if (chat.socket?.readyState === WebSocket.OPEN) chatSend({ type: "join", room: chat.room, ...chatProfile() });
+  }
+}
+
+function updateChatProfile(payload) {
+  if (typeof payload.name === "string") {
+    writeSetting("nightmare-chat-name", payload.name);
+    if (/^#[0-9a-f]{6}$/i.test(payload.color || "")) writeSetting("nightmare-chat-color", payload.color);
+    if (typeof payload.status === "string") writeSetting("nightmare-chat-status", payload.status);
+    const avatar = document.querySelector("#profile-avatar");
+    avatar.textContent = profileInitial(payload.name);
+    document.querySelector("#profile-name").textContent = payload.name;
+    avatar.style.setProperty("--user-color", payload.color || "#f0445e");
+    document.querySelector("#profile-status").textContent = payload.status || "Online";
+  }
+}
+
+function handleChatPayload(data) {
+  if (!data || typeof data.type !== "string") return;
+  if (data.type === "room-state") {
+    chat.room = data.room;
+    chat.selfId = data.selfId;
+    chat.messages = Array.isArray(data.history) ? data.history : [];
+    chat.users = Array.isArray(data.users) ? data.users : [];
+    chat.typingUsers.clear();
+    const room = allChatRooms().find((entry) => entry.id === chat.room);
+    document.querySelector("#active-channel-name").textContent = chat.room;
+    document.querySelector("#active-channel-topic").textContent = room?.topic || "A room made by the community.";
+    document.querySelector("#chat-input").placeholder = `Message #${chat.room}`;
+    renderChatChannels();
+    renderMembers();
+    renderChatFeed();
+  } else if (data.type === "rooms") {
+    chat.serverRooms = Array.isArray(data.rooms)
+      ? data.rooms.filter((room) => typeof room === "string" && /^[a-z0-9-]{1,24}$/.test(room))
+      : [];
+    renderChatChannels();
+  } else if (data.type === "members") {
+    chat.users = Array.isArray(data.users) ? data.users : [];
+    renderMembers();
+  } else if (data.type === "message" && data.message) {
+    chat.messages.push(data.message);
+    chat.messages = chat.messages.slice(-50);
+    if (!chat.open && data.message.userId !== chat.selfId && !data.message.system) {
+      chat.unread += 1;
+      updateUnreadBadge();
+      playChatSound();
+    }
+    if (data.message.userId !== chat.selfId) chat.typingUsers.delete(data.message.userId);
+    updateTypingIndicator();
+    renderChatFeed();
+  } else if (data.type === "typing") {
+    if (data.userId === chat.selfId) return;
+    if (data.active) chat.typingUsers.set(data.userId, data.name);
+    else chat.typingUsers.delete(data.userId);
+    clearTimeout(chat.typingExpiry.get(data.userId));
+    chat.typingExpiry.delete(data.userId);
+    updateTypingIndicator();
+    if (data.active) chat.typingExpiry.set(data.userId, setTimeout(() => {
+      chat.typingUsers.delete(data.userId);
+      updateTypingIndicator();
+      chat.typingExpiry.delete(data.userId);
+    }, 3_000));
+  } else if (data.type === "reaction") {
+    const message = chat.messages.find((entry) => entry.id === data.messageId);
+    if (message) {
+      message.reactions = data.reactions || {};
+      renderChatFeed();
+    }
+  } else if (data.type === "clear") {
+    chat.messages = [];
+    renderChatFeed();
+  } else if (data.type === "profile") {
+    updateChatProfile(data);
+  } else if (data.type === "error") {
+    document.querySelector("#typing-indicator").textContent = data.message || "Chat error.";
+    clearTimeout(typingIndicatorTimer);
+    typingIndicatorTimer = setTimeout(updateTypingIndicator, 3_000);
+  }
+}
+
+function connectChat() {
+  if (chat.socket && [WebSocket.CONNECTING, WebSocket.OPEN].includes(chat.socket.readyState)) return;
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const socket = new WebSocket(`${protocol}//${window.location.host}/chat-ws`);
+  chat.socket = socket;
+  socket.addEventListener("open", () => {
+    chat.reconnectDelay = 500;
+    chatSend({ type: "join", room: chat.room, ...chatProfile() });
+  });
+  socket.addEventListener("message", (event) => {
+    try {
+      handleChatPayload(JSON.parse(event.data));
+    } catch (error) {
+      console.warn("Could not parse chat server message:", error);
+    }
+  });
+  socket.addEventListener("close", () => {
+    if (chat.socket !== socket) return;
+    document.querySelector("#online-pill").classList.add("offline");
+    window.setTimeout(() => {
+      chat.reconnectDelay = Math.min(chat.reconnectDelay * 1.7, 10_000);
+      connectChat();
+    }, chat.reconnectDelay);
+  });
+  socket.addEventListener("open", () => document.querySelector("#online-pill").classList.remove("offline"));
+  socket.addEventListener("error", () => socket.close());
+}
+
+function sendChatComposer() {
+  const input = document.querySelector("#chat-input");
+  const text = input.value.trim();
+  if (!text || chat.socket?.readyState !== WebSocket.OPEN) return;
+  if (text.startsWith("/")) {
+    const [command, ...parts] = text.split(/\s+/);
+    const argument = parts.join(" ").trim();
+    if (command.toLowerCase() === "/join" && argument) {
+      const room = argument.toLowerCase().replace(/^#/, "").replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").slice(0, 24);
+      if (room) joinChatRoom(room);
+    } else {
+      chatSend({ type: "command", text });
+    }
+  } else {
+    chatSend({ type: "message", text, replyTo: chat.replyTo });
+  }
+  input.value = "";
+  chat.replyTo = null;
+  updateReplyPreview();
+  chatSend({ type: "typing", active: false });
+}
+
+document.querySelector("#chat-toggle").addEventListener("click", () => setChatOpen(!chat.open));
+document.querySelector("#chat-close").addEventListener("click", () => setChatOpen(false));
+document.querySelector("#create-room").addEventListener("click", createChatRoom);
+document.querySelector("#members-refresh").addEventListener("click", () => {
+  if (chat.socket?.readyState === WebSocket.OPEN) chatSend({ type: "join", room: chat.room, ...chatProfile() });
+});
+document.querySelector("#chat-composer").addEventListener("submit", (event) => {
+  event.preventDefault();
+  sendChatComposer();
+});
+document.querySelector("#chat-input").addEventListener("input", () => {
+  const now = Date.now();
+  if (now - chat.lastTypingSent > 700) {
+    chatSend({ type: "typing", active: true });
+    chat.lastTypingSent = now;
+  }
+  clearTimeout(typingStopTimer);
+  typingStopTimer = setTimeout(() => chatSend({ type: "typing", active: false }), 1_700);
+});
+document.querySelector("#cancel-reply").addEventListener("click", () => {
+  chat.replyTo = null;
+  updateReplyPreview();
+});
+document.querySelector("#clear-chat").addEventListener("click", () => chatSend({ type: "command", text: "/clear" }));
+document.querySelector("#stealth-toggle").addEventListener("click", (event) => {
+  const enabled = event.currentTarget.getAttribute("aria-pressed") !== "true";
+  event.currentTarget.setAttribute("aria-pressed", String(enabled));
+  document.querySelector("#chat-workspace").classList.toggle("stealth-blur", enabled);
+  document.querySelector("#chat-stealth-setting").checked = enabled;
+  writeSetting("nightmare-chat-stealth", String(enabled));
+});
+document.querySelector("#pin-toggle").addEventListener("click", (event) => {
+  const enabled = event.currentTarget.getAttribute("aria-pressed") !== "true";
+  event.currentTarget.setAttribute("aria-pressed", String(enabled));
+  document.querySelector("#chat-workspace").classList.toggle("pinned", enabled);
+});
+document.querySelector("#profile-settings").addEventListener("click", () => {
+  const profile = chatProfile();
+  document.querySelector("#chat-display-name").value = profile.name;
+  document.querySelector("#chat-display-color").value = profile.color;
+  document.querySelector("#chat-status").value = profile.status;
+  document.querySelector("#chat-sound").checked = readSetting("nightmare-chat-sound", "true") === "true";
+  document.querySelector("#chat-stealth-setting").checked = readSetting("nightmare-chat-stealth", "false") === "true";
+  document.querySelector("#chat-profile-dialog").showModal();
+});
+document.querySelectorAll("[data-close-profile]").forEach((button) => {
+  button.addEventListener("click", () => document.querySelector("#chat-profile-dialog").close());
+});
+document.querySelector("#chat-profile-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const profile = {
+    name: document.querySelector("#chat-display-name").value.trim().slice(0, 24) || "Wanderer",
+    color: document.querySelector("#chat-display-color").value,
+    status: document.querySelector("#chat-status").value.trim().slice(0, 40) || "Online",
+  };
+  writeSetting("nightmare-chat-name", profile.name);
+  writeSetting("nightmare-chat-color", profile.color);
+  writeSetting("nightmare-chat-status", profile.status);
+  writeSetting("nightmare-chat-sound", String(document.querySelector("#chat-sound").checked));
+  writeSetting("nightmare-chat-stealth", String(document.querySelector("#chat-stealth-setting").checked));
+  document.querySelector("#stealth-toggle").setAttribute("aria-pressed", String(document.querySelector("#chat-stealth-setting").checked));
+  document.querySelector("#chat-workspace").classList.toggle("stealth-blur", document.querySelector("#chat-stealth-setting").checked);
+  updateProfileDisplay();
+  chatSend({ type: "profile", ...profile });
+  document.querySelector("#chat-profile-dialog").close();
+});
+document.querySelector("#emoji-button").addEventListener("click", () => {
+  const input = document.querySelector("#chat-input");
+  const emojis = ["✨", "🔥", "😂", "👍", "💀", "❤️"];
+  const emoji = emojis[Math.floor(Math.random() * emojis.length)];
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? input.value.length;
+  input.setRangeText(emoji, start, end, "end");
+  input.focus();
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && chat.open && !settingsDialog.open &&
+      !document.querySelector("#chat-profile-dialog").open) {
+    setChatOpen(false);
+  }
+});
+
 function gameDocument(gameId) {
   const gameData = {
     "2048": {
@@ -641,6 +1176,12 @@ document.addEventListener("keydown", (event) => {
 renderBookmarks();
 createTab();
 setCloaking(cloakToggle.checked);
+updateProfileDisplay();
+renderChatChannels();
+document.querySelector("#chat-stealth-setting").checked = readSetting("nightmare-chat-stealth", "false") === "true";
+document.querySelector("#stealth-toggle").setAttribute("aria-pressed", String(document.querySelector("#chat-stealth-setting").checked));
+document.querySelector("#chat-workspace").classList.toggle("stealth-blur", document.querySelector("#chat-stealth-setting").checked);
+connectChat();
 navigator.serviceWorker?.register("/uv/uv.sw.js", { scope: "/" }).catch((error) => {
   console.error("Could not register the proxy service worker:", error);
 });

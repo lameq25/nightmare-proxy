@@ -1,6 +1,6 @@
 # Nightmare Proxy
 
-A dark, tabbed browser-style web proxy built with Express, Ultraviolet, and Bare Server. Nightmare includes four color themes, a Google/DuckDuckGo/Brave search selector, multiple in-app tabs, persistent bookmarks, a searchable games hub with five playable HTML5 games, an app launcher, tab cloaking, and a configurable panic key.
+A dark, tabbed browser-style web proxy built with Express, Ultraviolet, and Bare Server. Nightmare includes four color themes, a Google/DuckDuckGo/Brave search selector, multiple in-app tabs, persistent bookmarks, a searchable games hub with five playable HTML5 games, an app launcher, tab cloaking, and a configurable panic key. Real-time community chat shares the existing HTTP listener through a dedicated `/chat-ws` WebSocket endpoint.
 
 ## Run locally
 
@@ -43,3 +43,5 @@ Create an app from the repository using the Node.js buildpack. Set the run comma
 ## Notes
 
 This app forwards browser traffic to websites you choose. Keep a public deployment private or protect it with your host's access-control features; an unrestricted public proxy can be abused. Bare Server blocks local/private destination IPs by default. The about:blank option embeds the Nightmare interface in a blank window; tab cloaking only changes the interface's title and favicon.
+
+Chat channels are `#general`, `#games`, `#links`, and `#off-topic`; use `/join <room>` to create or enter a custom room. Other commands: `/nick <name>`, `/status <text>`, `/shrug`, `/roll [dice]d[sides]`, and `/clear`. Messages and rooms are held in memory and reset when the server restarts. The server applies per-connection message rate limits and caps room history and room count.
